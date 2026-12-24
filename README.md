@@ -16,6 +16,18 @@
 | Vulkan | Compiles to SPIR-V. Needs no subgroup support. No Vulkan host is included. |
 | D3D11-class SM5/DXBC | Compiles with FXC. No DX11 host is included. |
 
+There are also ports in [`SMAA/Ports/`](SMAA/Ports). Setup notes are at the top of each file.
+
+| Port | Status |
+| --- | --- |
+| [WebGPU (WGSL)](SMAA/Ports/SMAA-WGSL.wgsl) | Tested in a browser. Same output as the HLSL version. |
+| [OpenGL 4.3+ / Vulkan (GLSL)](SMAA/Ports/SMAA-GLSL.glsl) | Compiles with glslang. No GL or Vulkan app has run it yet. |
+| [Unity](SMAA/Ports/SMAA-Unity.hlsl) | Same output in the D3D12 demo, untested in Unity itself |
+| [Unreal Engine 5](SMAA/Ports/SMAA-Unreal.ush) | Same output in the D3D12 demo, untested in the engine |
+| [Metal](SMAA/Ports/SMAA-Metal.metal) | Untested on Apple hardware, and not yet built with Apple's compiler |
+
+The GLSL and Metal versions were converted to HLSL and run in the demo, where they land within 1/255 of the original shader.
+
 DXC handles SM6 and SPIR-V; use FXC for SM5/DXBC. On devices without `R8G8_UNORM` typed UAV support, use an RGBA8 edge texture. See [docs/INTEGRATION.md](docs/INTEGRATION.md).
 
 ## Overview
@@ -28,7 +40,7 @@ On the demo corridor:
 - **0.020 ms vs 0.209 ms** for blend weights at 4K, a **10x** speedup.
 - **Maximum 1/255 difference** from the original path on the 3D scene, with flat regions unchanged.
 
-Most of the savings come from skipping blend-weight work. Shared fetches make edge detection cheaper too.
+Most of that comes from the blend weights. Edge detection is cheaper too, since neighboring pixels share fetches.
 
 <p align="center">
   <img src="docs/screenshot.png" alt="SMAA compute demo: procedural raymarched corridor at 720p" width="900">
@@ -279,6 +291,7 @@ dotnet run --project Demo/Demo.csproj -c Release -- --width 3840 --height 2160 -
 .
 ├── SMAA/                     Drop-in shader folder
 │   ├── SMAA.hlsl             Optimized SMAA shader library
+│   ├── Ports/                WGSL, GLSL, Metal, Unity and Unreal versions
 │   ├── AreaTex.rg8           SMAA area LUT, 160x560 RG8
 │   └── SearchTex.r8          SMAA search LUT, 64x16 R8
 ├── LICENSE                   MIT license, including the original SMAA notice

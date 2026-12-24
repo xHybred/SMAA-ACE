@@ -7,6 +7,8 @@
 - The compute path uses no wave intrinsics, so the same code compiles for Shader Model 6 with DXC and for Shader Model 5 with FXC (D3D11-class targets).
 - D3D12 register bindings are the default. Define `SMAA_VULKAN=1` for Vulkan descriptor-set bindings and DXC SPIR-V output.
 
+Ports for WebGPU, GLSL, Metal, Unity and Unreal are in `SMAA/Ports/`. Everything below about passes, textures and dispatch sizes still applies, but bindings and some formats differ, so check the header of the port. WGSL, GLSL and Metal only have the compute path.
+
 ## D3D12 resource contract
 
 | Resource | Format | Size | Usage |
@@ -210,7 +212,7 @@ dxc -T vs_6_0 -E SMAAFullscreenVS    -spirv -DSMAA_VULKAN=1 SMAA.hlsl
 | 12 | `EdgesSampler` |
 | 13 | `AreaSampler` |
 
-Use `VK_IMAGE_LAYOUT_GENERAL` for the storage images and `VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL` for sampled resources, with image memory barriers between passes. Match the 48-byte constant buffer layout in the host (three 16-byte vectors). The edge mask is an R32 signed integer storage image with the same word/tile layout as D3D12.
+Use `VK_IMAGE_LAYOUT_GENERAL` for the storage images and `VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL` for sampled resources, with image memory barriers between passes. Match the 80-byte constant buffer layout in the host (five 16-byte vectors). The edge mask is an R32 signed integer storage image with the same word/tile layout as D3D12.
 
 The shader uses no subgroup operations. `R8G8_UNORM` storage-image support is optional on some older devices; in that case use an RGBA8 edge texture and change the declared format and UAV type to match.
 
