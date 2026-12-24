@@ -12,3 +12,6 @@ publish/
 
 # Generated quality sweeps
 Demo/QualityResults*/
+
+# Local agent tooling
+.openchamber/

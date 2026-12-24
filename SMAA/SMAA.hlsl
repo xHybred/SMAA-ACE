@@ -4,8 +4,9 @@
 
     The SMAA algorithm, area texture and search texture were created by
     Jorge Jimenez, Jose I. Echevarria, Tiago Sousa and Diego Gutierrez, and
-    are distributed under the MIT license. See LICENSE-SMAA.txt for the
-    original notice.
+    are distributed under the MIT license. See the LICENSE file at the
+    root of this repository for the original notice; include it when copying
+    this folder into another project.
 
     Original SMAA project:
         https://github.com/iryoku/smaa
@@ -25,7 +26,7 @@
     Compute path (recommended):
 
         1. SMAAEdgeDetectionCS
-           - 32x8 group, two pixels per thread, 32x16 pixels per group.
+           - 16x8 group, one 2x2 quad per thread, 32x16 pixels per group.
            - Writes EdgesTex (RG8) only where an edge is present.
            - Packs a 2-bit edge code per pixel into a per-tile mask and
              writes that mask to EdgeMask (R32I).
@@ -35,7 +36,7 @@
 
         2. SMAABlendWeightsCS
            - Reads the per-tile mask, compacts every active edge pixel and
-             processes all of them. There is no sparse-tile skip.
+             processes only those. Uses 64 threads per 32x16 tile.
            - Writes BlendTex (RGBA8).
 
         3. SMAAResolvePS
@@ -52,7 +53,7 @@
              entry point only when the mode is used. The canonical entry point
              does not reference this code, so DXC removes it entirely for the
              default path.
-           - Costs roughly 40-55% more than the optimized path in the demo at
+           - Costs roughly 42-48% more than the optimized path in the demo at
              3D resolutions, mostly in edge detection.
 
     Pixel fallback:
@@ -68,35 +69,31 @@
     COMPILE-TIME OPTIONS
     -------------------------------------------------------------------------
 
-        SMAA_USE_SM6=1          Use SM6 wave compaction (default).
-        SMAA_USE_SM6=0          Use the SM5 groupshared atomic fallback.
         SMAA_VULKAN=1           Emit Vulkan bindings for DXC SPIR-V.
         SMAA_VULKAN=0           Emit D3D12 registers (default).
         SMAA_ENABLE_COMPUTE=0   Exclude compute entry points.
         SMAA_ENABLE_PIXEL=0     Exclude pixel-shader entry points.
 
     D3D12 examples:
-        dxc -T cs_6_0 -E SMAAEdgeDetectionCS  -DSMAA_USE_SM6=1 SMAA.hlsl
-        dxc -T cs_6_0 -E SMAABlendWeightsCS   -DSMAA_USE_SM6=1 SMAA.hlsl
+        dxc -T cs_6_0 -E SMAAEdgeDetectionCS  SMAA.hlsl
+        dxc -T cs_6_0 -E SMAABlendWeightsCS   SMAA.hlsl
         dxc -T ps_6_0 -E SMAAResolvePS        SMAA.hlsl
         dxc -T vs_6_0 -E SMAAFullscreenVS     SMAA.hlsl
 
-        SM5/DXBC fallback (FXC; DXC does not accept SM5 profiles):
-        fxc /T vs_5_0 /E SMAAFullscreenVS     /DSMAA_USE_SM6=0 SMAA.hlsl
-        fxc /T cs_5_0 /E SMAAEdgeDetectionCS  /DSMAA_USE_SM6=0 SMAA.hlsl
-        fxc /T cs_5_0 /E SMAABlendWeightsCS   /DSMAA_USE_SM6=0 SMAA.hlsl
-        fxc /T ps_5_0 /E SMAAResolvePS        /DSMAA_USE_SM6=0 SMAA.hlsl
-        The define is required for every entry point, including the vertex
-        shader, because SMAA_USE_SM6=1 is rejected below shader model 6.
+        SM5/DXBC (FXC; DXC does not accept SM5 profiles):
+        fxc /T vs_5_0 /E SMAAFullscreenVS     SMAA.hlsl
+        fxc /T cs_5_0 /E SMAAEdgeDetectionCS  SMAA.hlsl
+        fxc /T cs_5_0 /E SMAABlendWeightsCS   SMAA.hlsl
+        fxc /T ps_5_0 /E SMAAResolvePS        SMAA.hlsl
 
     Vulkan examples:
         dxc -T cs_6_0 -E SMAAEdgeDetectionCS -spirv -DSMAA_VULKAN=1 SMAA.hlsl
         dxc -T cs_6_0 -E SMAABlendWeightsCS  -spirv -DSMAA_VULKAN=1 SMAA.hlsl
         dxc -T ps_6_0 -E SMAAResolvePS       -spirv -DSMAA_VULKAN=1 SMAA.hlsl
 
-        Add -DSMAA_USE_SM6=0 for the groupshared-atomic fallback. For Vulkan,
-        target a Vulkan 1.1+ environment so that subgroup operations are
-        available when SMAA_USE_SM6=1.
+        No subgroup operations are used, so no Vulkan subgroup support is
+        required. Hosts that still define SMAA_USE_SM6 can keep doing so; it
+        no longer has any effect.
 
     -------------------------------------------------------------------------
     RESOURCES
@@ -191,10 +188,6 @@
 #define SMAA_VULKAN 0
 #endif
 
-#ifndef SMAA_USE_SM6
-#define SMAA_USE_SM6 1
-#endif
-
 #ifndef SMAA_ENABLE_COMPUTE
 #define SMAA_ENABLE_COMPUTE 1
 #endif
@@ -241,10 +234,6 @@
 #define SMAA_AREATEX_MAX_DISTANCE       16
 #define SMAA_AREATEX_MAX_DISTANCE_DIAG  20
 #define SMAA_AREATEX_PIXEL_SIZE         (1.0 / float2(160.0, 560.0))
-
-#if SMAA_USE_SM6 && defined(__SHADER_TARGET_MAJOR) && (__SHADER_TARGET_MAJOR < 6)
-#error "SMAA_USE_SM6 requires shader model 6.0 or newer. Define SMAA_USE_SM6=0 for SM5."
-#endif
 
 // D3D12 uses registers; Vulkan uses explicit descriptor set bindings.
 #if SMAA_VULKAN
@@ -354,26 +343,33 @@ SamplerState AreaSampler SMAA_REGISTER(s, 2);
 #define SMAA_SEARCHTEX_PACKED_SIZE      float2(64.0, 16.0)
 #define SMAA_LOCAL_CONTRAST_ADAPTATION_FACTOR 2.0
 
-#define SMAA_GROUP_SIZE_X 32
-#define SMAA_GROUP_SIZE_Y 8
-#define SMAA_BATCH_SIZE         2
+// Both compute passes work on 32x16 pixel tiles.
+#define SMAA_TILE_SIZE_X        32
+#define SMAA_TILE_SIZE_Y        16
 #define SMAA_EDGE_MASK_WORDS    32
-// Upper bound on compacted entries: one slot per pixel processed by the group.
-#define SMAA_ACTIVE_SLOTS       (SMAA_GROUP_SIZE_X * SMAA_GROUP_SIZE_Y * SMAA_BATCH_SIZE)
+// Upper bound on compacted entries: one slot per pixel of the tile.
+#define SMAA_ACTIVE_SLOTS       (SMAA_TILE_SIZE_X * SMAA_TILE_SIZE_Y)
+// The blend pass covers the same 32x16 tile with fewer threads. Most tiles are
+// empty, so launching threads is a large part of the cost of a sparse frame.
+#define SMAA_BLEND_THREADS      64
 
 
 /*=============================================================================
     Common helpers
 =============================================================================*/
 
+// Selects per component because HLSL 2021 rejects ?: on vectors, and select()
+// does not exist in older compilers.
 void SMAAMovc(bool2 cond, inout float2 variable, float2 value)
 {
-    variable = cond ? value : variable;
+    variable.x = cond.x ? value.x : variable.x;
+    variable.y = cond.y ? value.y : variable.y;
 }
 
 void SMAAMovc(bool4 cond, inout float4 variable, float4 value)
 {
-    variable = cond ? value : variable;
+    SMAAMovc(cond.xy, variable.xy, value.xy);
+    SMAAMovc(cond.zw, variable.zw, value.zw);
 }
 
 void SMAABlendingWeightCalculationOffsets(float2 texcoord, out float4 offset[3])
@@ -431,46 +427,35 @@ float SMAAAdaptiveThreshold(float3 center)
 // Low-contrast edge detection. Uses a full 3x3 neighborhood so it can apply a
 // luma-adaptive threshold and CMAA-style local contrast suppression. The
 // canonical path below is left untouched for the default mode.
-float2 SMAAColorEdgeDetectionLowContrastCore(int2 pixel, Texture2D<float4> colorTex, out bool hasEdges)
+//
+// block holds the 4x4 pixels around a 2x2 quad, row by row, starting one pixel
+// up and left of it. q is the pixel inside the quad, p its screen position.
+float2 SMAAColorEdgeDetectionLowContrastCore(int2 p, int2 q, float3 block[16], Texture2D<float4> colorTex)
 {
-    int2 size = int2(ScreenParams.xy);
-    int2 p = clamp(pixel, int2(0, 0), size - 1);
-    int2 lo = int2(0, 0);
-    int2 hi = size - 1;
+    int center = (q.y + 1) * 4 + q.x + 1;
+    float3 cC = block[center];
+    float3 cW = block[center - 1];
+    float3 cN = block[center - 4];
+    float3 cE = block[center + 1];
+    float3 cS = block[center + 4];
 
-    // Load the neighborhood incrementally so the compiler does not keep nine
-    // float3 values live at once.
-    float3 cC = colorTex.Load(int3(p, 0)).rgb;
-    float3 maxColor = cC;
-
-    float3 cW = colorTex.Load(int3(clamp(p + int2(-1, 0), lo, hi), 0)).rgb;
-    maxColor = max(maxColor, cW);
     float dLeft = SMAAMetric(cC, cW);
-
-    float3 cN = colorTex.Load(int3(clamp(p + int2(0, -1), lo, hi), 0)).rgb;
-    maxColor = max(maxColor, cN);
     float dTop = SMAAMetric(cC, cN);
-
-    float3 cE = colorTex.Load(int3(clamp(p + int2(1, 0), lo, hi), 0)).rgb;
-    maxColor = max(maxColor, cE);
     float dRight = SMAAMetric(cC, cE);
-
-    float3 cS = colorTex.Load(int3(clamp(p + int2(0, 1), lo, hi), 0)).rgb;
-    maxColor = max(maxColor, cS);
     float dBottom = SMAAMetric(cC, cS);
+    float3 maxColor = max(max(max(cC, cW), max(cN, cE)), cS);
 
-    // The diagonals are only needed by CMAA. Keeping them behind this branch
-    // lets adaptive-threshold mode run with five taps instead of nine.
+    // The diagonals are only used by CMAA.
     float2 cmaa = float2(0.0, 0.0);
     if ((Options.z & SMAA_LOW_CONTRAST_CMAA_LCA) != 0)
     {
-        float3 cNW = colorTex.Load(int3(clamp(p + int2(-1, -1), lo, hi), 0)).rgb;
+        float3 cNW = block[center - 5];
         maxColor = max(maxColor, cNW);
-        float3 cNE = colorTex.Load(int3(clamp(p + int2(1, -1), lo, hi), 0)).rgb;
+        float3 cNE = block[center - 3];
         maxColor = max(maxColor, cNE);
-        float3 cSW = colorTex.Load(int3(clamp(p + int2(-1, 1), lo, hi), 0)).rgb;
+        float3 cSW = block[center + 3];
         maxColor = max(maxColor, cSW);
-        float3 cSE = colorTex.Load(int3(clamp(p + int2(1, 1), lo, hi), 0)).rgb;
+        float3 cSE = block[center + 5];
         maxColor = max(maxColor, cSE);
 
         float dLeftN  = SMAAMetric(cN, cNW);
@@ -496,17 +481,19 @@ float2 SMAAColorEdgeDetectionLowContrastCore(int2 pixel, Texture2D<float4> color
 
     float2 centerDeltas = float2(dLeft, dTop) - cmaa;
     float2 edges = step(float2(threshold, threshold), centerDeltas);
-    hasEdges = (edges.x + edges.y) > 0.0;
 
-    if (!hasEdges)
+    [branch]
+    if (edges.x + edges.y <= 0.0)
     {
         return float2(0.0, 0.0);
     }
 
     // Neighboring deltas, not center-to-far deltas, are used for the local
     // contrast adaptation in this path.
-    float3 cWW = colorTex.Load(int3(clamp(p + int2(-2, 0), lo, hi), 0)).rgb;
-    float3 cNN = colorTex.Load(int3(clamp(p + int2(0, -2), lo, hi), 0)).rgb;
+    float3 cWW;
+    float3 cNN;
+    if (q.x == 0) cWW = colorTex.Load(int3(max(p + int2(-2, 0), 0), 0)).rgb; else cWW = block[center - 2];
+    if (q.y == 0) cNN = colorTex.Load(int3(max(p + int2(0, -2), 0), 0)).rgb; else cNN = block[center - 8];
     float dLeftLeft = SMAAMetric(cW, cWW);
     float dTopTop = SMAAMetric(cN, cNN);
 
@@ -530,16 +517,17 @@ float2 SMAAColorEdgeDetectionLowContrastCore(int2 pixel, Texture2D<float4> color
 float2 SMAAColorEdgeDetectionCore(int2 pixel, Texture2D<float4> colorTex, out bool hasEdges)
 {
     int2 size = int2(ScreenParams.xy);
-    int2 p = clamp(pixel, int2(0, 0), size - 1);
+    // Callers only pass in-bounds pixels, so each tap needs one bound at most.
+    int2 p = pixel;
 
     float4 delta;
     float3 c = colorTex.Load(int3(p, 0)).rgb;
     const float threshold = SMAAAdaptiveThreshold(c);
 
-    float3 cLeft = colorTex.Load(int3(clamp(p + int2(-1, 0), int2(0, 0), size - 1), 0)).rgb;
+    float3 cLeft = colorTex.Load(int3(max(p + int2(-1, 0), 0), 0)).rgb;
     delta.x = SMAAMetric(c, cLeft);
 
-    float3 cTop = colorTex.Load(int3(clamp(p + int2(0, -1), int2(0, 0), size - 1), 0)).rgb;
+    float3 cTop = colorTex.Load(int3(max(p + int2(0, -1), 0), 0)).rgb;
     delta.y = SMAAMetric(c, cTop);
 
     float2 edges = step(float2(threshold, threshold), delta.xy);
@@ -550,19 +538,19 @@ float2 SMAAColorEdgeDetectionCore(int2 pixel, Texture2D<float4> colorTex, out bo
         return float2(0.0, 0.0);
     }
 
-    float3 cRight = colorTex.Load(int3(clamp(p + int2(1, 0), int2(0, 0), size - 1), 0)).rgb;
+    float3 cRight = colorTex.Load(int3(min(p + int2(1, 0), size - 1), 0)).rgb;
     delta.z = SMAAMetric(c, cRight);
 
-    float3 cBottom = colorTex.Load(int3(clamp(p + int2(0, 1), int2(0, 0), size - 1), 0)).rgb;
+    float3 cBottom = colorTex.Load(int3(min(p + int2(0, 1), size - 1), 0)).rgb;
     delta.w = SMAAMetric(c, cBottom);
 
     float2 maxDelta = max(delta.xy, delta.zw);
 
     // The far deltas use the center sample, matching the reference shader.
-    float3 cLeftLeft = colorTex.Load(int3(clamp(p + int2(-2, 0), int2(0, 0), size - 1), 0)).rgb;
+    float3 cLeftLeft = colorTex.Load(int3(max(p + int2(-2, 0), 0), 0)).rgb;
     delta.z = SMAAMetric(c, cLeftLeft);
 
-    float3 cTopTop = colorTex.Load(int3(clamp(p + int2(0, -2), int2(0, 0), size - 1), 0)).rgb;
+    float3 cTopTop = colorTex.Load(int3(max(p + int2(0, -2), 0), 0)).rgb;
     delta.w = SMAAMetric(c, cTopTop);
 
     maxDelta = max(maxDelta.xy, delta.zw);
@@ -571,6 +559,56 @@ float2 SMAAColorEdgeDetectionCore(int2 pixel, Texture2D<float4> colorTex, out bo
     edges.xy *= step(finalDelta, SMAA_LOCAL_CONTRAST_ADAPTATION_FACTOR * delta.xy);
 
     return edges;
+}
+
+// Same detector for the compute pass, which processes 2x2 quads so that
+// neighboring pixels share their fetches. block holds the 3x3 pixels that start
+// one pixel up and left of the quad, row by row; its first entry is unused.
+// q is the pixel inside the quad, p its screen position.
+float2 SMAAColorEdgeDetectionQuad(int2 p, int2 q, float3 block[9], Texture2D<float4> colorTex)
+{
+    int center = (q.y + 1) * 3 + q.x + 1;
+    float3 c = block[center];
+    float threshold = SMAAAdaptiveThreshold(c);
+
+    float2 delta = float2(SMAAMetric(c, block[center - 1]), SMAAMetric(c, block[center - 3]));
+    float2 edges = step(float2(threshold, threshold), delta);
+
+    [branch]
+    if (edges.x + edges.y <= 0.0)
+    {
+        return float2(0.0, 0.0);
+    }
+
+    // One of each opposing pair is already in the block.
+    int2 last = int2(ScreenParams.xy) - 1;
+    float3 cLeftLeft, cRight, cTopTop, cBottom;
+    if (q.x == 0)
+    {
+        cLeftLeft = colorTex.Load(int3(max(p + int2(-2, 0), 0), 0)).rgb;
+        cRight = block[center + 1];
+    }
+    else
+    {
+        cLeftLeft = block[center - 2];
+        cRight = colorTex.Load(int3(min(p + int2(1, 0), last), 0)).rgb;
+    }
+    if (q.y == 0)
+    {
+        cTopTop = colorTex.Load(int3(max(p + int2(0, -2), 0), 0)).rgb;
+        cBottom = block[center + 3];
+    }
+    else
+    {
+        cTopTop = block[center - 6];
+        cBottom = colorTex.Load(int3(min(p + int2(0, 1), last), 0)).rgb;
+    }
+
+    float finalDelta = max(max(delta.x, delta.y),
+                           max(max(SMAAMetric(c, cRight), SMAAMetric(c, cBottom)),
+                               max(SMAAMetric(c, cLeftLeft), SMAAMetric(c, cTopTop))));
+
+    return edges * step(finalDelta, SMAA_LOCAL_CONTRAST_ADAPTATION_FACTOR * delta);
 }
 
 /*=============================================================================
@@ -984,7 +1022,13 @@ float4 SMAANeighborhoodBlendingPS(float2 texcoord,
                                texcoord.xyxy);
 
     float4 color = blendingWeight.x * colorTex.SampleLevel(ColorLinearSampler, blendingCoord.xy, 0);
-    color += blendingWeight.y * colorTex.SampleLevel(ColorLinearSampler, blendingCoord.zw, 0);
+
+    // Most blended pixels have a weight on one side only.
+    [branch]
+    if (blendingWeight.y > 0.0)
+    {
+        color += blendingWeight.y * colorTex.SampleLevel(ColorLinearSampler, blendingCoord.zw, 0);
+    }
 
     return color;
 }
@@ -1035,6 +1079,18 @@ float4 SMAABlendWeightsPS(float4 position : SV_Position) : SV_Target
                                            float4(0.0, 0.0, 0.0, 0.0));
 }
 
+#if SMAA_OUTPUT_SRGB
+float SMAALinearToSRGB(float c)
+{
+    return c <= 0.0031308 ? c * 12.92 : 1.055 * pow(c, 1.0 / 2.4) - 0.055;
+}
+
+float3 SMAALinearToSRGB(float3 c)
+{
+    return float3(SMAALinearToSRGB(c.r), SMAALinearToSRGB(c.g), SMAALinearToSRGB(c.b));
+}
+#endif
+
 float4 SMAAResolvePS(float4 position : SV_Position) : SV_Target
 {
     float2 texcoord = position.xy * ScreenParams.zw;
@@ -1054,9 +1110,7 @@ float4 SMAAResolvePS(float4 position : SV_Position) : SV_Target
     float4 result = SMAANeighborhoodBlendingPS(texcoord, pixel, ColorTexLinear, BlendTex);
 #if SMAA_OUTPUT_SRGB
     float3 linearColor = saturate(result.rgb);
-    result.rgb = linearColor <= 0.0031308
-        ? linearColor * 12.92
-        : 1.055 * pow(linearColor, 1.0 / 2.4) - 0.055;
+    result.rgb = SMAALinearToSRGB(linearColor);
 #endif
     return result;
 }
@@ -1070,52 +1124,68 @@ float4 SMAAResolvePS(float4 position : SV_Position) : SV_Target
 #if SMAA_ENABLE_COMPUTE
 
 groupshared int g_EdgeMask[SMAA_EDGE_MASK_WORDS];
-groupshared uint g_ActiveIDs[SMAA_ACTIVE_SLOTS];
-groupshared uint g_ActiveCount;
+// Tile-linear pixel id in bits 0-15, 2-bit edge code in bits 16-17.
+groupshared uint g_ActivePixels[SMAA_ACTIVE_SLOTS];
+// Pixels with a north edge in bits 0-15, west-only pixels in bits 16-31.
+groupshared uint g_ActiveCounts;
 
-// Each group owns a 32x16 pixel tile (32x8 threads, two pixels per thread).
+// Writes one pixel's edges and adds them to the tile mask. local is the pixel
+// position inside the tile.
+void SMAAStoreEdges(int2 p, int2 local, float2 edges)
+{
+    if (edges.x + edges.y > 0.0)
+    {
+        EdgesTexRW[p] = edges;
+
+        uint id = uint(local.y) * SMAA_TILE_SIZE_X + uint(local.x);
+        uint code = uint(edges.x > 0.5) | (uint(edges.y > 0.5) << 1u);
+        InterlockedOr(g_EdgeMask[id / 16u], int(code << ((id % 16u) * 2u)));
+    }
+}
+
+// Each group owns a 32x16 pixel tile: 16x8 threads with a 2x2 quad each. A quad
+// needs 8 color loads for its left and top deltas, against 12 when every pixel
+// loads its own.
 // The tile edge mask is one 32-bit word per 16 pixels: 512 pixels / 16 = 32
 // words. Word w, bit pair (2*b, 2*b+1) holds the X/Y edge bits for pixel
 // (w*16 + b) in tile-linear order. In-bounds pixels with no edge leave their
 // pair at zero, so nothing has to clear the mask between frames.
-[numthreads(SMAA_GROUP_SIZE_X, SMAA_GROUP_SIZE_Y, 1)]
-void SMAAEdgeDetectionCS(uint3 groupID : SV_GroupID, uint threadID : SV_GroupIndex)
+[numthreads(SMAA_TILE_SIZE_X / 2, SMAA_TILE_SIZE_Y / 2, 1)]
+void SMAAEdgeDetectionCS(uint3 groupID : SV_GroupID,
+                         uint3 groupThreadID : SV_GroupThreadID,
+                         uint threadID : SV_GroupIndex)
 {
-    const uint2 groupSize = uint2(SMAA_GROUP_SIZE_X, SMAA_GROUP_SIZE_Y);
-    const uint2 workingArea = groupSize * uint2(1, SMAA_BATCH_SIZE);
-    const uint2 screenSize = uint2(ScreenParams.xy);
-    const uint groupPixels = groupSize.x * groupSize.y;
-
     if (threadID < SMAA_EDGE_MASK_WORDS)
     {
         g_EdgeMask[threadID] = 0;
     }
     GroupMemoryBarrierWithGroupSync();
 
+    int2 size = int2(ScreenParams.xy);
+    int2 quad = int2(groupThreadID.xy) * 2;
+    int2 origin = int2(groupID.xy) * int2(SMAA_TILE_SIZE_X, SMAA_TILE_SIZE_Y) + quad;
+
+    float3 block[9];
     [unroll]
-    for (uint batch = 0; batch < SMAA_BATCH_SIZE; ++batch)
+    for (int i = 0; i < 9; ++i)
     {
-        uint id = batch * groupPixels + threadID;
-        uint2 pos = groupID.xy * workingArea + uint2(id % groupSize.x, id / groupSize.x);
-        uint code = 0u;
-
-        if (pos.x < screenSize.x && pos.y < screenSize.y)
+        block[i] = float3(0.0, 0.0, 0.0);
+        if (i > 0)
         {
-            bool hasEdges;
-            float2 edges = SMAAColorEdgeDetectionCore(int2(pos), ColorTexGamma, hasEdges);
-
-            if (hasEdges && any(edges))
-            {
-                EdgesTexRW[pos] = edges;
-                code = uint(edges.x > 0.5) | (uint(edges.y > 0.5) << 1u);
-            }
+            int2 tap = origin + int2(i % 3, i / 3) - 1;
+            block[i] = ColorTexGamma.Load(int3(clamp(tap, 0, size - 1), 0)).rgb;
         }
+    }
 
-        if (code != 0u)
+    [unroll]
+    for (int k = 0; k < 4; ++k)
+    {
+        int2 q = int2(k & 1, k >> 1);
+        int2 p = origin + q;
+
+        if (p.x < size.x && p.y < size.y)
         {
-            uint word = id / 16u;
-            uint shift = (id % 16u) * 2u;
-            InterlockedOr(g_EdgeMask[word], int(code << shift));
+            SMAAStoreEdges(p, quad + q, SMAAColorEdgeDetectionQuad(p, q, block, ColorTexGamma));
         }
     }
 
@@ -1129,45 +1199,40 @@ void SMAAEdgeDetectionCS(uint3 groupID : SV_GroupID, uint threadID : SV_GroupInd
 }
 
 // Optional low-contrast edge detector. Kept as a separate entry point so the
-// canonical shader compiles exactly as before when this path is not selected.
-[numthreads(SMAA_GROUP_SIZE_X, SMAA_GROUP_SIZE_Y, 1)]
-void SMAAEdgeDetectionLowContrastCS(uint3 groupID : SV_GroupID, uint threadID : SV_GroupIndex)
+// canonical shader does not pay for it. Sharing the 3x3 neighborhoods of a quad
+// takes 16 color loads instead of 36.
+[numthreads(SMAA_TILE_SIZE_X / 2, SMAA_TILE_SIZE_Y / 2, 1)]
+void SMAAEdgeDetectionLowContrastCS(uint3 groupID : SV_GroupID,
+                                    uint3 groupThreadID : SV_GroupThreadID,
+                                    uint threadID : SV_GroupIndex)
 {
-    const uint2 groupSize = uint2(SMAA_GROUP_SIZE_X, SMAA_GROUP_SIZE_Y);
-    const uint2 workingArea = groupSize * uint2(1, SMAA_BATCH_SIZE);
-    const uint2 screenSize = uint2(ScreenParams.xy);
-    const uint groupPixels = groupSize.x * groupSize.y;
-
     if (threadID < SMAA_EDGE_MASK_WORDS)
     {
         g_EdgeMask[threadID] = 0;
     }
     GroupMemoryBarrierWithGroupSync();
 
+    int2 size = int2(ScreenParams.xy);
+    int2 quad = int2(groupThreadID.xy) * 2;
+    int2 origin = int2(groupID.xy) * int2(SMAA_TILE_SIZE_X, SMAA_TILE_SIZE_Y) + quad;
+
+    float3 block[16];
     [unroll]
-    for (uint batch = 0; batch < SMAA_BATCH_SIZE; ++batch)
+    for (int i = 0; i < 16; ++i)
     {
-        uint id = batch * groupPixels + threadID;
-        uint2 pos = groupID.xy * workingArea + uint2(id % groupSize.x, id / groupSize.x);
-        uint code = 0u;
+        int2 tap = origin + int2(i % 4, i / 4) - 1;
+        block[i] = ColorTexGamma.Load(int3(clamp(tap, 0, size - 1), 0)).rgb;
+    }
 
-        if (pos.x < screenSize.x && pos.y < screenSize.y)
+    [unroll]
+    for (int k = 0; k < 4; ++k)
+    {
+        int2 q = int2(k & 1, k >> 1);
+        int2 p = origin + q;
+
+        if (p.x < size.x && p.y < size.y)
         {
-            bool hasEdges;
-            float2 edges = SMAAColorEdgeDetectionLowContrastCore(int2(pos), ColorTexGamma, hasEdges);
-
-            if (hasEdges && any(edges))
-            {
-                EdgesTexRW[pos] = edges;
-                code = uint(edges.x > 0.5) | (uint(edges.y > 0.5) << 1u);
-            }
-        }
-
-        if (code != 0u)
-        {
-            uint word = id / 16u;
-            uint shift = (id % 16u) * 2u;
-            InterlockedOr(g_EdgeMask[word], int(code << shift));
+            SMAAStoreEdges(p, quad + q, SMAAColorEdgeDetectionLowContrastCore(p, q, block, ColorTexGamma));
         }
     }
 
@@ -1180,113 +1245,85 @@ void SMAAEdgeDetectionLowContrastCS(uint3 groupID : SV_GroupID, uint threadID : 
     }
 }
 
-[numthreads(SMAA_GROUP_SIZE_X, SMAA_GROUP_SIZE_Y, 1)]
+// Compacts the edge pixels of one 32x16 tile by scanning the bits of its mask,
+// then runs the weight calculation on those pixels only. No wave operations are
+// needed, so shader models 5 and 6 share this path.
+[numthreads(SMAA_BLEND_THREADS, 1, 1)]
 void SMAABlendWeightsCS(uint3 groupID : SV_GroupID, uint threadID : SV_GroupIndex)
 {
-    const uint2 groupSize = uint2(SMAA_GROUP_SIZE_X, SMAA_GROUP_SIZE_Y);
-    const uint2 workingArea = groupSize * uint2(1, SMAA_BATCH_SIZE);
+    if (threadID == 0u)
+    {
+        g_ActiveCounts = 0u;
+    }
 
-    // Rebuild the tile mask in shared memory. The edge pass wrote it as one
-    // word per 16 pixels; here every thread owns two consecutive pixel ids and
-    // tests the 2-bit code at its own slot.
+    // One mask word (16 pixels) per thread for the first 32 threads.
+    uint mask = 0u;
     if (threadID < SMAA_EDGE_MASK_WORDS)
     {
         int2 maskCoord = int2(int(groupID.x * SMAA_EDGE_MASK_WORDS + threadID), int(groupID.y));
-        g_EdgeMask[threadID] = EdgeMaskTex.Load(int3(maskCoord, 0));
-    }
-
-    if (threadID == 0)
-    {
-        g_ActiveCount = 0;
+        mask = uint(EdgeMaskTex.Load(int3(maskCoord, 0)));
     }
     GroupMemoryBarrierWithGroupSync();
 
-    uint id0 = threadID * SMAA_BATCH_SIZE + 0;
-    uint id1 = threadID * SMAA_BATCH_SIZE + 1;
-
-    uint word0 = id0 / 16u;
-    uint word1 = id1 / 16u;
-    uint shift0 = (id0 % 16u) * 2u;
-    uint shift1 = (id1 % 16u) * 2u;
-
-    uint code0 = (uint(g_EdgeMask[word0]) >> shift0) & 3u;
-    uint code1 = (uint(g_EdgeMask[word1]) >> shift1) & 3u;
-
-    bool active0 = code0 != 0u;
-    bool active1 = code1 != 0u;
-
-    // Compact the active pixels of this tile into a shared list. Each wave
-    // reserves a contiguous block with one atomic, then scatters its set lanes
-    // into that block with a prefix count. The SM5 path falls back to one
-    // atomic per pixel but produces the same list semantics.
-#if SMAA_USE_SM6
-    uint count0 = WaveActiveCountBits(active0);
-    uint count1 = WaveActiveCountBits(active1);
-    uint base0 = 0;
-    uint base1 = 0;
-    if (WaveGetLaneIndex() == 0)
+    if (mask != 0u)
     {
-        InterlockedAdd(g_ActiveCount, count0, base0);
-        InterlockedAdd(g_ActiveCount, count1, base1);
-    }
-    base0 = WaveReadLaneFirst(base0);
-    base1 = WaveReadLaneFirst(base1);
-    if (active0)
-    {
-        g_ActiveIDs[base0 + WavePrefixCountBits(active0)] = id0;
-    }
-    if (active1)
-    {
-        g_ActiveIDs[base1 + WavePrefixCountBits(active1)] = id1;
-    }
-#else
-    if (active0)
-    {
-        uint slot0;
-        InterlockedAdd(g_ActiveCount, 1u, slot0);
-        g_ActiveIDs[slot0] = id0;
-    }
-    if (active1)
-    {
-        uint slot1;
-        InterlockedAdd(g_ActiveCount, 1u, slot1);
-        g_ActiveIDs[slot1] = id1;
-    }
-#endif
+        // Pixels with a north edge run the diagonal and horizontal searches;
+        // west-only pixels skip both. Filling the list with the first kind from
+        // the front and the second from the back keeps threads that run
+        // together on the same branch. Both kinds share the list without
+        // overlapping because a pixel is in only one of them.
+        uint north = (mask >> 1u) & 0x55555555u;
+        uint west = mask & 0x55555555u & ~north;
 
+        uint base;
+        InterlockedAdd(g_ActiveCounts, countbits(north) | (countbits(west) << 16u), base);
+
+        uint slot = base & 0xFFFFu;
+        while (north != 0u)
+        {
+            uint bit = firstbitlow(north);
+            north &= north - 1u;
+            g_ActivePixels[slot] = (threadID * 16u + (bit >> 1u)) | (((mask >> bit) & 3u) << 16u);
+            ++slot;
+        }
+
+        slot = SMAA_ACTIVE_SLOTS - 1u - (base >> 16u);
+        while (west != 0u)
+        {
+            uint bit = firstbitlow(west);
+            west &= west - 1u;
+            g_ActivePixels[slot] = (threadID * 16u + (bit >> 1u)) | (1u << 16u);
+            --slot;
+        }
+    }
     GroupMemoryBarrierWithGroupSync();
 
-    // Every thread drains the compacted list with a stride equal to the thread
-    // count. Idle pixels never enter the list, so only real edges run the
-    // weight calculation.
-    uint activeCount = g_ActiveCount;
-    uint activeIndex = threadID;
-    while (activeIndex < activeCount)
+    // Every thread drains the list with a stride equal to the thread count.
+    uint northCount = g_ActiveCounts & 0xFFFFu;
+    uint activeCount = northCount + (g_ActiveCounts >> 16u);
+
+    for (uint index = threadID; index < activeCount; index += SMAA_BLEND_THREADS)
     {
-        uint id = g_ActiveIDs[activeIndex];
-        uint2 pos = groupID.xy * workingArea + uint2(id % groupSize.x, id / groupSize.x);
+        uint slot = index < northCount ? index : SMAA_ACTIVE_SLOTS - 1u - (index - northCount);
+        uint packed = g_ActivePixels[slot];
+        uint id = packed & 0xFFFFu;
+        uint2 pos = groupID.xy * uint2(SMAA_TILE_SIZE_X, SMAA_TILE_SIZE_Y) +
+                     uint2(id % SMAA_TILE_SIZE_X, id / SMAA_TILE_SIZE_X);
 
-        uint word = id / 16u;
-        uint shift = (id % 16u) * 2u;
-        uint code = (uint(g_EdgeMask[word]) >> shift) & 3u;
-
-        float2 e = float2(float(code & 1u), float((code >> 1u) & 1u));
+        float2 e = float2(float((packed >> 16u) & 1u), float((packed >> 17u) & 1u));
         float2 pixcoord = float2(pos) + 0.5;
         float2 texcoord = pixcoord * ScreenParams.zw;
         float4 offset[3];
         SMAABlendingWeightCalculationOffsets(texcoord, offset);
 
-        float4 weights = SMAABlendingWeightCalculationPS(texcoord,
-                                                         pixcoord,
-                                                         offset,
-                                                         e,
-                                                         EdgesTex,
-                                                         AreaLUT,
-                                                         SearchLUT,
-                                                         float4(0.0, 0.0, 0.0, 0.0));
-
-        BlendTexRW[pos] = weights;
-        activeIndex += groupSize.x * groupSize.y;
+        BlendTexRW[pos] = SMAABlendingWeightCalculationPS(texcoord,
+                                                          pixcoord,
+                                                          offset,
+                                                          e,
+                                                          EdgesTex,
+                                                          AreaLUT,
+                                                          SearchLUT,
+                                                          float4(0.0, 0.0, 0.0, 0.0));
     }
 }
 

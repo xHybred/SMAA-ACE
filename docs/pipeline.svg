@@ -25,8 +25,8 @@
       <rect x="50" y="92" width="190" height="148" rx="12" fill="#101d2e" stroke="#2a3e58"/>
       <rect x="50" y="92" width="190" height="4" rx="2" fill="url(#bar)"/>
       <text x="70" y="124" fill="#63e6be" font-size="14" font-weight="700" letter-spacing="1.2">EDGE DETECT</text>
-      <text x="70" y="150" fill="#c9d6e5" font-size="13">Compute 32x8</text>
-      <text x="70" y="169" fill="#8ea2ba" font-size="13">2 px per thread</text>
+      <text x="70" y="150" fill="#c9d6e5" font-size="13">Compute 16x8</text>
+      <text x="70" y="169" fill="#8ea2ba" font-size="13">2x2 quad per thread</text>
       <text x="70" y="188" fill="#8ea2ba" font-size="13">32x16 pixel tile</text>
       <text x="70" y="207" fill="#8ea2ba" font-size="13">edge-only writes</text>
     </g>
@@ -49,8 +49,8 @@
       <rect x="510" y="92" width="190" height="148" rx="12" fill="#101d2e" stroke="#2a3e58"/>
       <rect x="510" y="92" width="190" height="4" rx="2" fill="url(#bar)"/>
       <text x="530" y="124" fill="#63e6be" font-size="14" font-weight="700" letter-spacing="1.2">COMPACT</text>
-      <text x="530" y="150" fill="#c9d6e5" font-size="13">SM6 wave queue</text>
-      <text x="530" y="169" fill="#8ea2ba" font-size="13">SM5 atomic fallback</text>
+      <text x="530" y="150" fill="#c9d6e5" font-size="13">bit-scan queue</text>
+      <text x="530" y="169" fill="#8ea2ba" font-size="13">same code on SM5/SM6</text>
       <text x="530" y="188" fill="#8ea2ba" font-size="13">active pixels only</text>
       <text x="530" y="207" fill="#8ea2ba" font-size="13">512-slot group queue</text>
     </g>
@@ -75,7 +75,7 @@
       <text x="990" y="124" fill="#63e6be" font-size="14" font-weight="700" letter-spacing="1.2">RESOLVE</text>
       <text x="990" y="150" fill="#c9d6e5" font-size="13">Pixel shader</text>
       <text x="990" y="169" fill="#8ea2ba" font-size="13">3 weight loads</text>
-      <text x="990" y="188" fill="#8ea2ba" font-size="13">two-tap blend</text>
+      <text x="990" y="188" fill="#8ea2ba" font-size="13">one or two color taps</text>
       <text x="990" y="207" fill="#8ea2ba" font-size="13">always writes</text>
     </g>
   </g>
@@ -83,6 +83,6 @@
   <g font-family="Segoe UI, Inter, Arial, sans-serif">
     <line x1="50" y1="270" x2="1150" y2="270" stroke="#243650" stroke-width="1"/>
     <text x="50" y="296" fill="#8ea2ba" font-size="13">EdgesTex and BlendTex must be cleared each frame. The tile mask does not require a clear.</text>
-    <text x="50" y="315" fill="#5f748d" font-size="12">Measured 4K corridor: 0.169 ms SMAA-ACE versus 0.352 ms original 2013 path on an RTX 4070 SUPER.</text>
+    <text x="50" y="315" fill="#5f748d" font-size="12">Measured 4K corridor: 0.118 ms SMAA-ACE versus 0.331 ms original 2013 path on an RTX 4070 SUPER.</text>
   </g>
 </svg>

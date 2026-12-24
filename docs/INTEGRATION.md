@@ -4,7 +4,7 @@
 
 - Optimized path: `SMAAEdgeDetectionCS` -> `SMAABlendWeightsCS` -> `SMAAResolvePS`.
 - Comparison path: the demo-only original 2013 SMAA pixel shaders exposed by `Demo/Reference/SMAAReference.hlsl`.
-- The optimized compute path uses Shader Model 6.0 wave intrinsics by default. Compile with `SMAA_USE_SM6=0` for the groupshared-atomic SM5/DXBC fallback used by D3D11-class targets.
+- The compute path uses no wave intrinsics, so the same code compiles for Shader Model 6 with DXC and for Shader Model 5 with FXC (D3D11-class targets).
 - D3D12 register bindings are the default. Define `SMAA_VULKAN=1` for Vulkan descriptor-set bindings and DXC SPIR-V output.
 
 ## D3D12 resource contract
@@ -74,7 +74,7 @@ The demo uses a root signature with `b0`, a seven-SRV table starting at `t0`, an
 
 ## Dispatch and tile layout
 
-Each group has 256 threads (`32x8`) and covers a `32x16` pixel tile, with two pixels per thread:
+Each group covers a `32x16` pixel tile. The edge pass uses 128 threads (`16x8`, one 2x2 quad per thread); the blend pass uses 64. Both use the same group counts:
 
 ```text
 dispatchX = ceil(width  / 32)
@@ -85,7 +85,7 @@ EdgeMaskHeight = dispatchY
 
 The tile mask is 32 32-bit words, one word per 16 pixels. Word `w` holds 16 pixels `w*16 .. w*16+15` in tile-linear order, two bits per pixel: bit 0 is the X edge, bit 1 is the Y edge. Word `w` for group `(gx, gy)` is stored at `(gx * 32 + w, gy)`. In-bounds pixels without an edge leave their two bits at zero, so the mask does not need a texture-level clear. Out-of-bounds threads write nothing.
 
-The edge pass writes `EdgesTex` only when an edge is present. The blend pass rebuilds the mask in groupshared memory, compacts active pixel IDs into a shared list, and drains that list with a thread-count stride. Pixels without edges never run the search or weight calculation.
+The edge pass writes `EdgesTex` only when an edge is present. The blend pass scans the bits of each mask word, compacts active pixels into a shared list with top-edge pixels first, and drains that list with a thread-count stride. Pixels without edges never run the search or weight calculation.
 
 ## Barrier sequence
 
@@ -146,7 +146,7 @@ The stock `SMAAEdgeDetectionCS` entry point can vary its threshold with the cent
 
 This is the canonical detector, not the low-contrast entry point. It adds one luma dot product and a smoothstep per edge candidate, reads no additional texels, and changes neither the edge texture nor the blend path. When `Options.w = 0`, `SearchParams.x` is used exactly as before. The low-contrast entry point keeps its own `LowContrastParams` thresholds. Tune `AdaptiveParams` on your own content; the defaults were selected on the procedural SDR demo scenes.
 
-The low-contrast mode is roughly 40-55% slower than optimized stock in 3D because it reads nine color texels per pixel and finds more active edges. It uses no blur, smoothing, or sharpening pass. The stock entry point does not call any low-contrast code, so DXC removes it from the stock PSO. Hosts that only use stock SMAA do not need to compile the low-contrast entry point at all; the demo compiles it only when `--low-contrast-edge` is present.
+The low-contrast mode is roughly 42-48% slower than optimized stock in 3D because it reads a full 3x3 neighborhood per pixel (16 loads per 2x2 quad) and finds more active edges. It uses no blur, smoothing, or sharpening pass. The stock entry point does not call any low-contrast code, so DXC removes it from the stock PSO. Hosts that only use stock SMAA do not need to compile the low-contrast entry point at all; the demo compiles it only when `--low-contrast-edge` is present.
 
 ### Compile-time option specialization
 
@@ -212,21 +212,21 @@ dxc -T vs_6_0 -E SMAAFullscreenVS    -spirv -DSMAA_VULKAN=1 SMAA.hlsl
 
 Use `VK_IMAGE_LAYOUT_GENERAL` for the storage images and `VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL` for sampled resources, with image memory barriers between passes. Match the 48-byte constant buffer layout in the host (three 16-byte vectors). The edge mask is an R32 signed integer storage image with the same word/tile layout as D3D12.
 
-The default `SMAA_USE_SM6=1` path uses wave operations, which DXC lowers to subgroup operations. Target Vulkan 1.1+ and check that the device exposes the required subgroup support; if it does not, compile with `SMAA_USE_SM6=0` to use the groupshared-atomic fallback. `R8G8_UNORM` storage-image support is optional on some older devices; in that case use an RGBA8 edge texture and change the declared format and UAV type to match.
+The shader uses no subgroup operations. `R8G8_UNORM` storage-image support is optional on some older devices; in that case use an RGBA8 edge texture and change the declared format and UAV type to match.
 
-Both compaction paths compile to SPIR-V. The Vulkan path is **not runtime-validated by this repository**: the demo, descriptors, barriers, and measurements are D3D12-only.
+The Vulkan path is **not runtime-validated by this repository**: the demo, descriptors, barriers, and measurements are D3D12-only.
 
 ## SM5 and DXBC notes
 
 The shader model 5 path targets D3D11-class compute. DXC does not accept SM5 profiles, so use FXC:
 
 ```bat
-fxc /nologo /T vs_5_0 /E SMAAFullscreenVS /DSMAA_USE_SM6=0 /Fo SMAAFullscreenVS.cso SMAA.hlsl
-fxc /nologo /T cs_5_0 /E SMAAEdgeDetectionCS /DSMAA_USE_SM6=0 /Fo SMAAEdgeDetectionCS.cso SMAA.hlsl
-fxc /nologo /T cs_5_0 /E SMAABlendWeightsCS /DSMAA_USE_SM6=0 /Fo SMAABlendWeightsCS.cso SMAA.hlsl
-fxc /nologo /T ps_5_0 /E SMAAResolvePS /DSMAA_USE_SM6=0 /Fo SMAAResolvePS.cso SMAA.hlsl
+fxc /nologo /T vs_5_0 /E SMAAFullscreenVS /Fo SMAAFullscreenVS.cso SMAA.hlsl
+fxc /nologo /T cs_5_0 /E SMAAEdgeDetectionCS /Fo SMAAEdgeDetectionCS.cso SMAA.hlsl
+fxc /nologo /T cs_5_0 /E SMAABlendWeightsCS /Fo SMAABlendWeightsCS.cso SMAA.hlsl
+fxc /nologo /T ps_5_0 /E SMAAResolvePS /Fo SMAAResolvePS.cso SMAA.hlsl
 ```
 
-Define `SMAA_USE_SM6=0` for every entry point. The shader deliberately errors if the SM6 wave path is requested below shader model 6. The optional low-contrast entry compiles as `cs_5_0` with the same define.
+The optional low-contrast entry compiles as `cs_5_0` too. Earlier versions needed `SMAA_USE_SM6=0` here; the define is no longer used and is safe to leave in place.
 
 The SM5 path uses the same D3D register bindings. Typed UAV support varies on older D3D11-class hardware; if `R8G8_UNORM` storage is unsupported, use RGBA8 for `EdgesTex` and update the declared format and UAV type. No D3D11 host, resource setup, or runtime validation is included in this repository.

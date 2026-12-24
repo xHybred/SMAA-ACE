@@ -13,8 +13,7 @@
 | Target | Status |
 | --- | --- |
 | D3D12 + SM6 | Default. Demo and benchmarks use this path. |
-| Vulkan + SM6 | Compiles to SPIR-V. No Vulkan host is included. |
-| Vulkan + SM5 | Compiles to SPIR-V with `SMAA_USE_SM6=0`. No runtime validation. |
+| Vulkan | Compiles to SPIR-V. Needs no subgroup support. No Vulkan host is included. |
 | D3D11-class SM5/DXBC | Compiles with FXC. No DX11 host is included. |
 
 DXC handles SM6 and SPIR-V; use FXC for SM5/DXBC. On devices without `R8G8_UNORM` typed UAV support, use an RGBA8 edge texture. See [docs/INTEGRATION.md](docs/INTEGRATION.md).
@@ -25,11 +24,11 @@ The reference SMAA 1x pipeline runs edge detection and blend-weight calculation 
 
 On the demo corridor:
 
-- **0.169 ms vs 0.352 ms** at 3840x2160, a **52% reduction**.
-- **0.051 ms vs 0.222 ms** for blend weights at 4K, a **4.35x** speedup.
+- **0.118 ms vs 0.331 ms** at 3840x2160, a **64% reduction**.
+- **0.020 ms vs 0.209 ms** for blend weights at 4K, a **10x** speedup.
 - **Maximum 1/255 difference** from the original path on the 3D scene, with flat regions unchanged.
 
-Edge detection is roughly neutral. The savings come from skipping blend-weight work.
+Most of the savings come from skipping blend-weight work. Shared fetches make edge detection cheaper too.
 
 <p align="center">
   <img src="docs/screenshot.png" alt="SMAA compute demo: procedural raymarched corridor at 720p" width="900">
@@ -44,17 +43,18 @@ Edge detection is roughly neutral. The savings come from skipping blend-weight w
 | Optimization | What it does |
 | --- | --- |
 | **Compute edge and blend stages** | Replaces the reference fullscreen edge and blend-weight pixel passes with two compute dispatches, enabling thread-group cooperation and shared-memory queues. |
-| **32x8 groups, two pixels per thread** | Covers a 32x16 pixel tile per group. |
+| **2x2 quads per edge thread** | Neighboring pixels share their color fetches: 8 loads per quad instead of 12 for the left and top deltas. Each 16x8 group covers a 32x16 pixel tile. |
 | **2-bit tile mask** | Packs two edge bits per pixel into 32 `R32I` words per tile, about 0.25 bytes per pixel instead of a full-resolution RG8 edge mask. The mask is built in groupshared memory and written once per tile. |
 | **On-chip mask clear** | The first 32 threads clear the groupshared mask words. No full-resolution mask texture is allocated or cleared. |
 | **Active-pixel compaction** | Edge pixels are compacted into a 512-slot groupshared queue. Only queued pixels run the blend-weight search, LUT sampling, and weight write. |
-| **SM6 wave compaction** | `WaveActiveCountBits`, one atomic per wave per batch, and `WavePrefixCountBits` produce the active list with minimal atomic traffic. |
-| **SM5 fallback** | A per-active-pixel groupshared-atomic path for SM5/DXBC builds (`SMAA_USE_SM6=0`). Compile it with FXC for D3D11-class targets. |
+| **Bit-scan compaction** | Each thread scans one mask word with `firstbitlow` and reserves its queue slots with a single groupshared atomic. It needs no wave intrinsics, so SM5, SM6, and Vulkan run the same code. |
+| **64-thread blend groups** | Most tiles contain no edges, so launching threads dominates the blend cost of a sparse frame. A 32x16 tile uses 64 threads instead of 256. |
+| **Branch-sorted queue** | Pixels with a top edge, which run the diagonal and horizontal searches, are queued ahead of left-only pixels, so threads that run together take the same branch. |
 | **Edge-only writes** | The edge compute shader writes `EdgesTex` only when an edge is present; it does not store zeros for inactive pixels. The host must still clear `EdgesTex` and `BlendTex` each frame because blend searches read neighboring texels. |
 | **Mask supplies the blend edge pair** | The blend pass reads the 2-bit edge code from the tile mask instead of fetching `EdgesTex` per pixel. |
 | **Direct integer loads** | Edge detection and the first diagonal search use exact integer `Load` operations instead of filtered samples. The second diagonal search intentionally remains bilinear because its quarter-pixel offset encodes crossing-edge information. |
 | **Early exit after left/top** | Edge detection returns immediately when neither the left nor top delta exceeds the threshold, matching the reference discard without issuing the remaining color loads. |
-| **Resolve integer loads** | Resolve fetches the three relevant blend weights with `Load` instead of filtered samples and uses the same two-tap neighborhood blend as the reference. |
+| **Resolve integer loads** | Resolve fetches the three relevant blend weights with `Load` instead of filtered samples and uses the same neighborhood blend as the reference. The second color sample is skipped when its weight is zero. |
 | **Compile-time PSO specialization** | `SMAA_EDGE_MODE` and `SMAA_DEBUG_MODE` fold the runtime `Options.x`/`Options.y` branches. The demo compiles two edge and three resolve variants and selects the matching PSO. Most of the measured gain is in resolve. |
 | **Separate low-contrast entry** | The optional low-contrast detector is a separate compute entry point. The demo only compiles it when enabled. |
 
@@ -64,24 +64,24 @@ Edge detection is roughly neutral. The savings come from skipping blend-weight w
 
 | Pass | Optimized | Original 2013 | Difference |
 | --- | ---: | ---: | ---: |
-| Edge detection | 0.058 ms | 0.059 ms | Neutral |
-| Blend weights | 0.051 ms | 0.222 ms | 4.35x faster |
-| Resolve | 0.060 ms | 0.069 ms | 1.15x faster |
-| **Total** | **0.169 ms** | **0.352 ms** | **52% lower** |
+| Edge detection | 0.044 ms | 0.060 ms | 1.36x faster |
+| Blend weights | 0.020 ms | 0.209 ms | 10x faster |
+| Resolve | 0.053 ms | 0.062 ms | 1.17x faster |
+| **Total** | **0.118 ms** | **0.331 ms** | **64% lower** |
 
-The gain is content-dependent. The 2D high-frequency stress pattern has far more edges, so fewer pixels are skipped: at 4K the optimized path is 0.545 ms versus 0.858 ms, a 36.5% reduction. On that pattern the optimized edge pass is slightly slower than the reference edge pass (0.103 ms versus 0.090 ms), while the compacted blend pass still wins overall.
+The gain is content-dependent. The 2D high-frequency stress pattern has far more edges, so fewer pixels are skipped: at 4K the optimized path is 0.477 ms versus 0.855 ms, a 44.2% reduction. Edge detection is also faster there (0.084 ms versus 0.093 ms).
 
 ## Benchmarks
 
-Measured on an NVIDIA RTX 4070 SUPER with GPU timestamp queries. Values are medians of 300-frame runs, three repeats, at the native output resolution, with the D3D12 debug layer disabled. The scene is drawn before timestamp 0, so the numbers cover the SMAA passes only. See [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for the method and caveats.
+Measured on an NVIDIA RTX 4070 SUPER with GPU timestamp queries. Values are medians of 120-frame runs, three repeats, at the native output resolution, with the D3D12 debug layer disabled. The scene is drawn before timestamp 0, so the numbers cover the SMAA passes only. See [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for the method and caveats.
 
 ### 3D corridor
 
 | Resolution | Optimized | Original 2013 | Reduction |
 | --- | ---: | ---: | ---: |
-| 1920x1080 | 0.055 ms | 0.115 ms | 52.2% |
-| 2560x1440 | 0.084 ms | 0.163 ms | 48.5% |
-| 3840x2160 | 0.169 ms | 0.352 ms | 52.0% |
+| 1920x1080 | 0.043 ms | 0.095 ms | 54.7% |
+| 2560x1440 | 0.063 ms | 0.160 ms | 60.6% |
+| 3840x2160 | 0.118 ms | 0.331 ms | 64.4% |
 
 ### 2D high-frequency stress test
 
@@ -89,9 +89,9 @@ Synthetic high-frequency pattern, included as a worst case. Its numbers are not 
 
 | Resolution | Optimized | Original 2013 | Reduction |
 | --- | ---: | ---: | ---: |
-| 1920x1080 | 0.132 ms | 0.194 ms | 32.0% |
-| 2560x1440 | 0.241 ms | 0.361 ms | 33.2% |
-| 3840x2160 | 0.545 ms | 0.858 ms | 36.5% |
+| 1920x1080 | 0.130 ms | 0.198 ms | 34.3% |
+| 2560x1440 | 0.218 ms | 0.345 ms | 36.8% |
+| 3840x2160 | 0.477 ms | 0.855 ms | 44.2% |
 
 ### Recommended threshold tiers
 
@@ -141,12 +141,12 @@ The overall result is close to flat 0.07: at 1080p adaptive is 0.12% worse on av
 
 | Scene | Stock | Low-contrast | Original 2013 |
 | --- | ---: | ---: | ---: |
-| 1080p 3D | 0.055 ms | 0.078 ms | 0.115 ms |
-| 1440p 3D | 0.084 ms | 0.123 ms | 0.163 ms |
-| 4K 3D | 0.169 ms | 0.248 ms | 0.352 ms |
-| 4K 2D stress | 0.545 ms | 0.620-0.641 ms | 0.858 ms |
+| 1080p 3D | 0.043 ms | 0.061 ms | 0.095 ms |
+| 1440p 3D | 0.063 ms | 0.092 ms | 0.160 ms |
+| 4K 3D | 0.118 ms | 0.175 ms | 0.331 ms |
+| 4K 2D stress | 0.477 ms | 0.522 ms | 0.855 ms |
 
-The LCE mode is 21-32% faster than the original SMAA but 40-55% slower than the default SMAA-ACE optimized path in 3D.
+The LCE mode is 36-47% faster than the original SMAA but 42-48% slower than the default SMAA-ACE optimized path in 3D.
 
 Against 4x SSAA at 4K 3D, it lowers MAE from 0.00033556 to 0.00032792 and pixels above 10/255 from 0.2220% to 0.1965%, with flat regions unchanged. The tradeoff is a small reduction in high-frequency energy (slightly softer edges) and a small increase in pixels changed by just over 1/255. The thresholds were tuned on the procedural demo scenes; real-content results may vary. It is **off by default**.
 
@@ -190,7 +190,7 @@ Example: run 1440p for 300 frames with the debug layer disabled.
 
 The renderer owns resource creation, descriptors, barriers, clears, and presentation. The full resource contract is in [docs/INTEGRATION.md](docs/INTEGRATION.md).
 
-The default build emits D3D12 register bindings. Define `SMAA_VULKAN=1` for Vulkan descriptor-set bindings, or compile with FXC plus `SMAA_USE_SM6=0` for the D3D11-class SM5 path.
+The default build emits D3D12 register bindings. Define `SMAA_VULKAN=1` for Vulkan descriptor-set bindings, or compile with FXC for the D3D11-class SM5 path.
 
 Minimal integration checklist:
 
@@ -205,23 +205,23 @@ Example shader compilation with DXC (run from inside `SMAA/`):
 
 ```powershell
 dxc -T vs_6_0 -E SMAAFullscreenVS SMAA.hlsl -Fo SMAAFullscreenVS.cso
-dxc -T cs_6_0 -E SMAAEdgeDetectionCS -DSMAA_USE_SM6=1 SMAA.hlsl -Fo SMAAEdgeDetectionCS.cso
-dxc -T cs_6_0 -E SMAABlendWeightsCS -DSMAA_USE_SM6=1 SMAA.hlsl -Fo SMAABlendWeightsCS.cso
+dxc -T cs_6_0 -E SMAAEdgeDetectionCS SMAA.hlsl -Fo SMAAEdgeDetectionCS.cso
+dxc -T cs_6_0 -E SMAABlendWeightsCS SMAA.hlsl -Fo SMAABlendWeightsCS.cso
 dxc -T ps_6_0 -E SMAAResolvePS SMAA.hlsl -Fo SMAAResolvePS.cso
 ```
 
-DXC does not compile Shader Model 5 profiles. For SM5/DXBC, use FXC with `SMAA_USE_SM6=0` for every entry point:
+DXC does not compile Shader Model 5 profiles. For SM5/DXBC, use FXC:
 
 ```bat
-fxc /nologo /T vs_5_0 /E SMAAFullscreenVS /DSMAA_USE_SM6=0 /Fo SMAAFullscreenVS.cso SMAA.hlsl
-fxc /nologo /T cs_5_0 /E SMAAEdgeDetectionCS /DSMAA_USE_SM6=0 /Fo SMAAEdgeDetectionCS.cso SMAA.hlsl
-fxc /nologo /T cs_5_0 /E SMAABlendWeightsCS /DSMAA_USE_SM6=0 /Fo SMAABlendWeightsCS.cso SMAA.hlsl
-fxc /nologo /T ps_5_0 /E SMAAResolvePS /DSMAA_USE_SM6=0 /Fo SMAAResolvePS.cso SMAA.hlsl
+fxc /nologo /T vs_5_0 /E SMAAFullscreenVS /Fo SMAAFullscreenVS.cso SMAA.hlsl
+fxc /nologo /T cs_5_0 /E SMAAEdgeDetectionCS /Fo SMAAEdgeDetectionCS.cso SMAA.hlsl
+fxc /nologo /T cs_5_0 /E SMAABlendWeightsCS /Fo SMAABlendWeightsCS.cso SMAA.hlsl
+fxc /nologo /T ps_5_0 /E SMAAResolvePS /Fo SMAAResolvePS.cso SMAA.hlsl
 ```
 
 Add `SMAAEdgeDetectionLowContrastCS` with `cs_5_0` only if you enable the optional low-contrast mode. The SM5 path compiles, but this repository ships no D3D11 host or runtime validation.
 
-For Vulkan SPIR-V, add `-spirv -DSMAA_VULKAN=1`. Both the SM6 wave path and the SM5 atomic fallback compile to SPIR-V with DXC. The Vulkan binding model and formats are documented in [docs/INTEGRATION.md](docs/INTEGRATION.md); no Vulkan host or runtime validation is included.
+For Vulkan SPIR-V, add `-spirv -DSMAA_VULKAN=1`. The Vulkan binding model and formats are documented in [docs/INTEGRATION.md](docs/INTEGRATION.md); no Vulkan host or runtime validation is included.
 
 ## Controls
 
@@ -280,9 +280,8 @@ dotnet run --project Demo/Demo.csproj -c Release -- --width 3840 --height 2160 -
 ├── SMAA/                     Drop-in shader folder
 │   ├── SMAA.hlsl             Optimized SMAA shader library
 │   ├── AreaTex.rg8           SMAA area LUT, 160x560 RG8
-│   ├── SearchTex.r8          SMAA search LUT, 64x16 R8
-│   └── LICENSE-SMAA.txt      MIT notice for the original SMAA authors
-├── LICENSE                   MIT license for this project
+│   └── SearchTex.r8          SMAA search LUT, 64x16 R8
+├── LICENSE                   MIT license, including the original SMAA notice
 ├── README.md
 ├── .gitignore
 ├── Demo/
@@ -314,7 +313,7 @@ dotnet run --project Demo/Demo.csproj -c Release -- --width 3840 --height 2160 -
 - **Performance is content-dependent.** Sparse-edge scenes benefit most. Dense, high-frequency content sees a smaller gain.
 - **R8G8 UAV support is not universal.** Some older devices do not support RG8 storage images; use an RGBA8 edge texture and adjust the image format as noted in [docs/INTEGRATION.md](docs/INTEGRATION.md).
 - **The SM5/DXBC path has no bundled host.** All stock and low-contrast entry points compile with FXC to shader model 5, but this repository includes no D3D11 renderer, resource setup, or runtime validation for that path.
-- **Vulkan compiles, but is not runtime-validated here.** The shader emits Vulkan bindings with `SMAA_VULKAN=1` and compiles to SPIR-V with both compaction paths. The bundled demo is D3D12-only, so Vulkan descriptors, barriers, and presentation are left to the host.
+- **Vulkan compiles, but is not runtime-validated here.** The shader emits Vulkan bindings with `SMAA_VULKAN=1` and compiles to SPIR-V. The bundled demo is D3D12-only, so Vulkan descriptors, barriers, and presentation are left to the host.
 - **Low-contrast mode is tuned on procedural scenes.** Validate it on your own content before shipping it.
 - **The luma-adaptive defaults are tuned on procedural SDR scenes.** They assume display-referred gamma-space input. Validate them after any tonemap, exposure, or color-space change.
 
@@ -328,6 +327,6 @@ dotnet run --project Demo/Demo.csproj -c Release -- --width 3840 --height 2160 -
 
 This project is released under the MIT License; see [LICENSE](LICENSE).
 
-The SMAA algorithm, original shader code, area texture, and search texture are MIT-licensed by Jorge Jimenez, Jose I. Echevarria, Tiago Sousa, and Diego Gutierrez. The original notice is in [SMAA/LICENSE-SMAA.txt](SMAA/LICENSE-SMAA.txt).
+The SMAA algorithm, original shader code, area texture, and search texture are MIT-licensed by Jorge Jimenez, Jose I. Echevarria, Tiago Sousa, and Diego Gutierrez. Their notice is included in [LICENSE](LICENSE); keep that file with the shader when you copy the `SMAA/` folder.
 
 This project is an independent implementation and is not affiliated with or endorsed by the original SMAA authors.
