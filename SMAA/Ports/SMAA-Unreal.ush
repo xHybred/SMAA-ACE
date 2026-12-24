@@ -983,6 +983,15 @@ void SMAAStoreEdges(int2 p, int2 local, float2 edges)
     }
 }
 
+// Quad position of a thread inside the edge group, in Z-order. Threads that run
+// together then cover a compact block instead of a wide strip, which keeps
+// their color loads close together in the texture cache.
+int2 SMAAQuadPosition(uint threadID)
+{
+    return int2((threadID & 1u) | ((threadID >> 1u) & 2u) | ((threadID >> 2u) & 4u) | ((threadID >> 3u) & 8u),
+                ((threadID >> 1u) & 1u) | ((threadID >> 2u) & 2u) | ((threadID >> 3u) & 4u));
+}
+
 // Each group owns a 32x16 pixel tile: 16x8 threads with a 2x2 quad each. A quad
 // needs 8 color loads for its left and top deltas, against 12 when every pixel
 // loads its own.
@@ -992,7 +1001,6 @@ void SMAAStoreEdges(int2 p, int2 local, float2 edges)
 // pair at zero, so nothing has to clear the mask between frames.
 [numthreads(SMAA_TILE_SIZE_X / 2, SMAA_TILE_SIZE_Y / 2, 1)]
 void SMAAEdgeDetectionCS(uint3 groupID : SV_GroupID,
-                         uint3 groupThreadID : SV_GroupThreadID,
                          uint threadID : SV_GroupIndex)
 {
     if (threadID < SMAA_EDGE_MASK_WORDS)
@@ -1002,7 +1010,7 @@ void SMAAEdgeDetectionCS(uint3 groupID : SV_GroupID,
     GroupMemoryBarrierWithGroupSync();
 
     int2 size = int2(SMAAScreenParams.xy);
-    int2 quad = int2(groupThreadID.xy) * 2;
+    int2 quad = SMAAQuadPosition(threadID) * 2;
     int2 origin = int2(groupID.xy) * int2(SMAA_TILE_SIZE_X, SMAA_TILE_SIZE_Y) + quad;
 
     float3 block[9];
@@ -1043,7 +1051,6 @@ void SMAAEdgeDetectionCS(uint3 groupID : SV_GroupID,
 // takes 16 color loads instead of 36.
 [numthreads(SMAA_TILE_SIZE_X / 2, SMAA_TILE_SIZE_Y / 2, 1)]
 void SMAAEdgeDetectionLowContrastCS(uint3 groupID : SV_GroupID,
-                                    uint3 groupThreadID : SV_GroupThreadID,
                                     uint threadID : SV_GroupIndex)
 {
     if (threadID < SMAA_EDGE_MASK_WORDS)
@@ -1053,7 +1060,7 @@ void SMAAEdgeDetectionLowContrastCS(uint3 groupID : SV_GroupID,
     GroupMemoryBarrierWithGroupSync();
 
     int2 size = int2(SMAAScreenParams.xy);
-    int2 quad = int2(groupThreadID.xy) * 2;
+    int2 quad = SMAAQuadPosition(threadID) * 2;
     int2 origin = int2(groupID.xy) * int2(SMAA_TILE_SIZE_X, SMAA_TILE_SIZE_Y) + quad;
 
     float3 block[16];

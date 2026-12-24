@@ -594,13 +594,21 @@ fn SMAAStoreEdgeMask(groupID: vec2<u32>, threadID: u32) {
     }
 }
 
+// Quad position of a thread inside the edge group, in Z-order. Threads that run
+// together then cover a compact block instead of a wide strip, which keeps
+// their color loads close together in the texture cache.
+fn quadPosition(threadID: u32) -> vec2<i32> {
+    return vec2<i32>(vec2<u32>(
+        (threadID & 1u) | ((threadID >> 1u) & 2u) | ((threadID >> 2u) & 4u) | ((threadID >> 3u) & 8u),
+        ((threadID >> 1u) & 1u) | ((threadID >> 2u) & 2u) | ((threadID >> 3u) & 4u)));
+}
+
 // Each group owns a 32x16 pixel tile: 16x8 threads with a 2x2 quad each.
 @compute @workgroup_size(16, 8, 1)
 fn SMAAEdgeDetectionCS(@builtin(workgroup_id) groupID: vec3<u32>,
-                       @builtin(local_invocation_id) groupThreadID: vec3<u32>,
                        @builtin(local_invocation_index) threadID: u32) {
     let size = vec2<i32>(params.screen.xy);
-    let quadPos = vec2<i32>(groupThreadID.xy) * 2;
+    let quadPos = quadPosition(threadID) * 2;
     let origin = vec2<i32>(groupID.xy * vec2<u32>(SMAA_TILE_SIZE_X, SMAA_TILE_SIZE_Y)) + quadPos;
 
     // Sharing the left and top taps of a quad takes 8 loads instead of 12.
@@ -624,10 +632,9 @@ fn SMAAEdgeDetectionCS(@builtin(workgroup_id) groupID: vec3<u32>,
 // takes 16 color loads instead of 36.
 @compute @workgroup_size(16, 8, 1)
 fn SMAAEdgeDetectionLowContrastCS(@builtin(workgroup_id) groupID: vec3<u32>,
-                                  @builtin(local_invocation_id) groupThreadID: vec3<u32>,
                                   @builtin(local_invocation_index) threadID: u32) {
     let size = vec2<i32>(params.screen.xy);
-    let quadPos = vec2<i32>(groupThreadID.xy) * 2;
+    let quadPos = quadPosition(threadID) * 2;
     let origin = vec2<i32>(groupID.xy * vec2<u32>(SMAA_TILE_SIZE_X, SMAA_TILE_SIZE_Y)) + quadPos;
 
     for (var i = 0; i < 16; i++) {

@@ -844,13 +844,21 @@ static void SMAAStoreEdges(int2 p,
     }
 }
 
+// Quad position of a thread inside the edge group, in Z-order. Threads that run
+// together then cover a compact block instead of a wide strip, which keeps
+// their color loads close together in the texture cache.
+inline int2 SMAAQuadPosition(uint threadID)
+{
+    return int2((threadID & 1u) | ((threadID >> 1u) & 2u) | ((threadID >> 2u) & 4u) | ((threadID >> 3u) & 8u),
+                ((threadID >> 1u) & 1u) | ((threadID >> 2u) & 2u) | ((threadID >> 3u) & 4u));
+}
+
 // Each group owns a 32x16 pixel tile: 16x8 threads with a 2x2 quad each.
 //
 // The tile edge mask is one 32-bit word per 16 pixels. Word w, bit pair
 // (2*b, 2*b+1) holds the X/Y edge bits for pixel (w*16 + b) in tile-linear
 // order. The mask is fully rewritten every frame and needs no clear.
 kernel void SMAAEdgeDetectionCS(uint2 groupID [[threadgroup_position_in_grid]],
-                                uint2 groupThreadID [[thread_position_in_threadgroup]],
                                 uint threadID [[thread_index_in_threadgroup]],
                                 constant SMAAParams& params [[buffer(0)]],
                                 texture2d<float> ColorTexGamma [[texture(0)]],
@@ -865,7 +873,7 @@ kernel void SMAAEdgeDetectionCS(uint2 groupID [[threadgroup_position_in_grid]],
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     int2 size = int2(params.ScreenParams.xy);
-    int2 quad = int2(groupThreadID) * 2;
+    int2 quad = SMAAQuadPosition(threadID) * 2;
     int2 origin = int2(groupID) * int2(SMAA_TILE_SIZE_X, SMAA_TILE_SIZE_Y) + quad;
 
     // Sharing the left and top taps of a quad takes 8 loads instead of 12. The
@@ -903,7 +911,6 @@ kernel void SMAAEdgeDetectionCS(uint2 groupID [[threadgroup_position_in_grid]],
 // Optional low-contrast edge detector. Sharing the 3x3 neighborhoods of a quad
 // takes 16 color loads instead of 36.
 kernel void SMAAEdgeDetectionLowContrastCS(uint2 groupID [[threadgroup_position_in_grid]],
-                                           uint2 groupThreadID [[thread_position_in_threadgroup]],
                                            uint threadID [[thread_index_in_threadgroup]],
                                            constant SMAAParams& params [[buffer(0)]],
                                            texture2d<float> ColorTexGamma [[texture(0)]],
@@ -918,7 +925,7 @@ kernel void SMAAEdgeDetectionLowContrastCS(uint2 groupID [[threadgroup_position_
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     int2 size = int2(params.ScreenParams.xy);
-    int2 quad = int2(groupThreadID) * 2;
+    int2 quad = SMAAQuadPosition(threadID) * 2;
     int2 origin = int2(groupID) * int2(SMAA_TILE_SIZE_X, SMAA_TILE_SIZE_Y) + quad;
 
     float3 block[16];

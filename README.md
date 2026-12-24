@@ -55,7 +55,7 @@ Most of that comes from the blend weights. Edge detection is cheaper too, since 
 | Optimization | What it does |
 | --- | --- |
 | **Compute edge and blend stages** | Replaces the reference fullscreen edge and blend-weight pixel passes with two compute dispatches, enabling thread-group cooperation and shared-memory queues. |
-| **2x2 quads per edge thread** | Neighboring pixels share their color fetches: 8 loads per quad instead of 12 for the left and top deltas. Each 16x8 group covers a 32x16 pixel tile. |
+| **2x2 quads per edge thread** | Neighboring pixels share their color fetches: 8 loads per quad instead of 12 for the left and top deltas. Each 16x8 group covers a 32x16 pixel tile, and its threads walk the tile in Z-order so nearby reads stay close in the texture cache. |
 | **2-bit tile mask** | Packs two edge bits per pixel into 32 `R32I` words per tile, about 0.25 bytes per pixel instead of a full-resolution RG8 edge mask. The mask is built in groupshared memory and written once per tile. |
 | **On-chip mask clear** | The first 32 threads clear the groupshared mask words. No full-resolution mask texture is allocated or cleared. |
 | **Active-pixel compaction** | Edge pixels are compacted into a 512-slot groupshared queue. Only queued pixels run the blend-weight search, LUT sampling, and weight write. |

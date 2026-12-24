@@ -62,7 +62,8 @@
 
     Every frame:
 
-        1. Clear EdgesTex and BlendTex to zero.
+        1. Clear EdgesTex and BlendTex to zero. On Vulkan, do it with a render
+           pass load op: vkCmdClearColorImage can be slow on RG8.
         2. Dispatch the edge pass with
            groupsX = (width + 31) / 32, groupsY = (height + 15) / 16.
         3. Make its writes visible to texture reads (in OpenGL,
@@ -893,6 +894,15 @@ void SMAAStoreEdges(ivec2 p, ivec2 tilePos, vec2 edges)
     }
 }
 
+// Quad position of a thread inside the edge group, in Z-order. Threads that run
+// together then cover a compact block instead of a wide strip, which keeps
+// their color loads close together in the texture cache.
+ivec2 SMAAQuadPosition(uint threadID)
+{
+    return ivec2((threadID & 1u) | ((threadID >> 1u) & 2u) | ((threadID >> 2u) & 4u) | ((threadID >> 3u) & 8u),
+                 ((threadID >> 1u) & 1u) | ((threadID >> 2u) & 2u) | ((threadID >> 3u) & 4u));
+}
+
 // The tile edge mask is one 32-bit word per 16 pixels. Word w, bit pair
 // (2*b, 2*b+1) holds the X/Y edge bits for pixel (w*16 + b) in tile-linear
 // order. The mask is fully rewritten every frame and needs no clear.
@@ -906,7 +916,7 @@ void main()
     SMAAGroupBarrier();
 
     ivec2 size = ivec2(ScreenParams.xy);
-    ivec2 quad = ivec2(gl_LocalInvocationID.xy) * 2;
+    ivec2 quad = SMAAQuadPosition(threadID) * 2;
     ivec2 origin = ivec2(gl_WorkGroupID.xy) * ivec2(SMAA_TILE_SIZE_X, SMAA_TILE_SIZE_Y) + quad;
 
 #ifdef SMAA_EDGE_DETECTION_LOW_CONTRAST_CS
