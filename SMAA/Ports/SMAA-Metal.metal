@@ -13,7 +13,7 @@
 
         SMAAEdgeDetectionCS             kernel, 16x8 threads per group
         SMAAEdgeDetectionLowContrastCS  kernel, 16x8, optional replacement
-        SMAABlendWeightsCS              kernel, 64x1 threads per group
+        SMAABlendWeightsCS              kernel, 128x1 threads per group
         SMAAFullscreenVS                vertex
         SMAAResolvePS                   fragment
 
@@ -28,11 +28,12 @@
         texture(2)  EdgesTex        rg8Unorm, screen size
         texture(3)  BlendTex        rgba8Unorm, screen size
         texture(4)  AreaLUT         AreaTex.rg8, 160x560, rg8Unorm
-        texture(5)  SearchLUT       SearchTex.r8, 64x16, r8Unorm
         texture(6)  EdgeMaskTex     r32Sint, groupsX * 32 by groupsY
         texture(7)  EdgesTexRW      EdgesTex, for writing
         texture(8)  BlendTexRW      BlendTex, for writing
         texture(9)  EdgeMaskTexRW   EdgeMaskTex, for writing
+
+        texture(5) is unused.
 
     The color texture needs .pixelFormatView usage so makeTextureView can
     create both views. The edges and blend textures need .shaderRead,
@@ -43,7 +44,8 @@
         1. Clear EdgesTex and BlendTex to zero with an empty render pass.
         2. Dispatch SMAAEdgeDetectionCS with
            groupsX = (width + 31) / 32, groupsY = (height + 15) / 16.
-        3. Dispatch SMAABlendWeightsCS with the same group counts.
+        3. Dispatch SMAABlendWeightsCS with
+           groupsX = (width + 31) / 32, groupsY = (height + 31) / 32.
         4. Draw three vertices with the resolve pass, culling disabled.
 
         Tracked textures in a serial encoder need no manual barriers.
@@ -136,19 +138,19 @@ constexpr sampler SMAASampler(coord::normalized, address::clamp_to_edge, filter:
 =============================================================================*/
 
 #define SMAA_AREATEX_SUBTEX_SIZE        (1.0 / 7.0)
-#define SMAA_SEARCHTEX_SIZE             float2(66.0, 33.0)
-#define SMAA_SEARCHTEX_PACKED_SIZE      float2(64.0, 16.0)
 #define SMAA_LOCAL_CONTRAST_ADAPTATION_FACTOR 2.0
 
-// Both compute passes work on 32x16 pixel tiles.
+// The edge pass works on 32x16 pixel tiles.
 #define SMAA_TILE_SIZE_X        32
 #define SMAA_TILE_SIZE_Y        16
 #define SMAA_EDGE_MASK_WORDS    32
-// Upper bound on compacted entries: one slot per pixel of the tile.
-#define SMAA_ACTIVE_SLOTS       (SMAA_TILE_SIZE_X * SMAA_TILE_SIZE_Y)
-// The blend pass covers the same 32x16 tile with fewer threads. Most tiles are
-// empty, so launching threads is a large part of the cost of a sparse frame.
-#define SMAA_BLEND_THREADS      64
+// The blend pass takes two edge tiles at once, one above the other. Most tiles
+// are empty, so launching threads is a large part of the cost of a sparse frame.
+#define SMAA_BLEND_TILE_SIZE    32
+#define SMAA_BLEND_MASK_WORDS   (SMAA_EDGE_MASK_WORDS * 2)
+#define SMAA_BLEND_THREADS      128
+// Upper bound on compacted entries: one slot per pixel of the blend tile.
+#define SMAA_ACTIVE_SLOTS       (SMAA_BLEND_TILE_SIZE * SMAA_BLEND_TILE_SIZE)
 
 
 /*=============================================================================
@@ -295,20 +297,19 @@ static float2 SMAAColorEdgeDetectionLowContrastCore(constant SMAAParams& params,
 // Exact-center edge detection. Works on 2x2 quads so that neighboring pixels
 // share their fetches. block holds the 3x3 pixels that start
 // one pixel up and left of the quad, row by row; its first entry is unused.
-// q is the pixel inside the quad, p its screen position.
-static float2 SMAAColorEdgeDetectionQuad(constant SMAAParams& params, int2 p, int2 q, thread const float3* block, texture2d<float> colorTex)
+// q is the pixel inside the quad, p its screen position. delta holds the pixel's
+// left and top differences, at least one of which reached the threshold.
+static float2 SMAAColorEdgeDetectionQuad(constant SMAAParams& params,
+                                         int2 p,
+                                         int2 q,
+                                         thread const float3* block,
+                                         float2 delta,
+                                         float threshold,
+                                         texture2d<float> colorTex)
 {
     int center = (q.y + 1) * 3 + q.x + 1;
     float3 c = block[center];
-    float threshold = SMAAAdaptiveThreshold(params, c);
-
-    float2 delta = float2(SMAAMetric(params, c, block[center - 1]), SMAAMetric(params, c, block[center - 3]));
     float2 edges = step(float2(threshold, threshold), delta);
-
-    if (edges.x + edges.y <= 0.0)
-    {
-        return float2(0.0, 0.0);
-    }
 
     // One of each opposing pair is already in the block.
     int2 last = int2(params.ScreenParams.xy) - 1;
@@ -486,95 +487,140 @@ static float2 SMAACalculateDiagWeights(constant SMAAParams& params,
     return weights;
 }
 
-static float SMAASearchLength(texture2d<float> searchTex, float2 e, float offset)
+// One search tap. x is the crossing edge, y the edge along the line, for both
+// orientations. The tap sits between four texels, so it covers two pixels of the
+// line and the row (or column) next to it.
+static float2 SMAASearchTap(texture2d<float> edgesTex, float along, float across, bool vertical)
 {
-    float2 scale = SMAA_SEARCHTEX_SIZE * float2(0.5, -1.0);
-    float2 bias = SMAA_SEARCHTEX_SIZE * float2(offset, 1.0);
-    scale += float2(-1.0, 1.0);
-    bias += float2(0.5, -0.5);
-    scale /= SMAA_SEARCHTEX_PACKED_SIZE;
-    bias /= SMAA_SEARCHTEX_PACKED_SIZE;
-    return searchTex.sample(SMAASampler, SMAAMad(scale, e, bias), level(0.0)).r;
-}
-
-static float SMAASearchXLeft(constant SMAAParams& params,
-                             texture2d<float> edgesTex,
-                             texture2d<float> searchTex,
-                             float2 texcoord,
-                             float end)
-{
-    float2 e = float2(0.0, 1.0);
-
-    while (texcoord.x > end && e.g > 0.8281 && e.r == 0.0)
+    if (vertical)
     {
-        e = edgesTex.sample(SMAASampler, texcoord, level(0.0)).rg;
-        texcoord = SMAAMad(-float2(2.0, 0.0), params.ScreenParams.zw, texcoord);
+        return edgesTex.sample(SMAASampler, float2(across, along), level(0.0)).gr;
     }
 
-    float offset = SMAAMad(-(255.0 / 127.0), SMAASearchLength(searchTex, e, 0.0), 3.25);
-    return SMAAMad(params.ScreenParams.z, offset, texcoord.x);
+    return edgesTex.sample(SMAASampler, float2(along, across), level(0.0)).rg;
 }
 
-static float SMAASearchXRight(constant SMAAParams& params,
-                              texture2d<float> edgesTex,
-                              texture2d<float> searchTex,
-                              float2 texcoord,
-                              float end)
+// Recovers the four texels behind a filtered search tap. Their weights are 21, 7,
+// 3 and 1 out of 32, so every combination gives a different sum. Bits: 0 = near
+// pixel, 1 = far pixel, 2 and 3 = the same two pixels in the neighboring line.
+static uint SMAADecodeTap(float value)
 {
-    float2 e = float2(0.0, 1.0);
+    int rest = int(value * 32.0 + 0.5);
+    uint bits = 0u;
 
-    while (texcoord.x < end && e.g > 0.8281 && e.r == 0.0)
+    if (rest >= 21) { bits |= 1u; rest -= 21; }
+    if (rest >= 7)  { bits |= 2u; rest -= 7; }
+    if (rest >= 3)  { bits |= 4u; rest -= 3; }
+    if (rest >= 1)  { bits |= 8u; }
+
+    return bits;
+}
+
+// Crossing code of the near (shift 0) or far (shift 1) pixel: 0, 1, 3 or 4, which
+// is the row or column of the area texture.
+static float SMAACrossingCode(uint crossing, uint shift)
+{
+    return float(3u * ((crossing >> shift) & 1u) + ((crossing >> (shift + 2u)) & 1u));
+}
+
+// Follows a line in both directions at once and returns the distance to each end
+// in pixels. Running the two searches in one loop costs as much as the longer one
+// instead of the sum. The last tap already holds the crossing edges, so the ends
+// need no search texture and no extra fetch.
+//
+// start, end: first and last tap positions along the line, x = left or up, y =
+// right or down. across: tap position on the other axis.
+static float2 SMAASearchLine(texture2d<float> edgesTex,
+                             float2 start,
+                             float2 end,
+                             float across,
+                             float pixcoord,
+                             float size,
+                             float pixelSize,
+                             bool vertical,
+                             thread float2& crossings)
+{
+    float2 tapA = float2(0.0, 1.0);
+    float2 tapB = float2(0.0, 1.0);
+    float2 pos = start;
+    bool goA = pos.x > end.x;
+    bool goB = pos.y < end.y;
+
+    while (goA || goB)
     {
-        e = edgesTex.sample(SMAASampler, texcoord, level(0.0)).rg;
-        texcoord = SMAAMad(float2(2.0, 0.0), params.ScreenParams.zw, texcoord);
+        if (goA)
+        {
+            tapA = SMAASearchTap(edgesTex, pos.x, across, vertical);
+            pos.x = SMAAMad(-2.0, pixelSize, pos.x);
+        }
+        if (goB)
+        {
+            tapB = SMAASearchTap(edgesTex, pos.y, across, vertical);
+            pos.y = SMAAMad(2.0, pixelSize, pos.y);
+        }
+
+        // Both pixels must have the edge (0.875) and nothing may cross it.
+        goA = goA && pos.x > end.x && tapA.y > 0.8281 && tapA.x == 0.0;
+        goB = goB && pos.y < end.y && tapB.y > 0.8281 && tapB.x == 0.0;
     }
 
-    float offset = SMAAMad(-(255.0 / 127.0), SMAASearchLength(searchTex, e, 0.5), 3.25);
-    return SMAAMad(-params.ScreenParams.z, offset, texcoord.x);
-}
+    uint crossA = SMAADecodeTap(tapA.x);
+    uint lineA = SMAADecodeTap(tapA.y);
+    uint crossB = SMAADecodeTap(tapB.x);
+    uint lineB = SMAADecodeTap(tapB.y);
 
-static float SMAASearchYUp(constant SMAAParams& params,
-                           texture2d<float> edgesTex,
-                           texture2d<float> searchTex,
-                           float2 texcoord,
-                           float end)
-{
-    float2 e = float2(1.0, 0.0);
+    // Pixels of the last tap that still belong to the line. A crossing edge lies
+    // on the left or top side of its pixel, so the two directions differ.
+    float2 count = float2(0.0, 0.0);
+    crossings = float2(0.0, 0.0);
 
-    while (texcoord.y > end && e.r > 0.8281 && e.g == 0.0)
+    if ((lineA & 1u) != 0u)
     {
-        e = edgesTex.sample(SMAASampler, texcoord, level(0.0)).rg;
-        texcoord = SMAAMad(-float2(0.0, 2.0), params.ScreenParams.zw, texcoord);
+        if ((crossA & 5u) != 0u)
+        {
+            count.x = 1.0;
+            crossings.x = SMAACrossingCode(crossA, 0u);
+        }
+        else if ((lineA & 2u) != 0u)
+        {
+            count.x = 2.0;
+            crossings.x = SMAACrossingCode(crossA, 1u);
+        }
+        else
+        {
+            count.x = 1.0;
+        }
     }
 
-    float offset = SMAAMad(-(255.0 / 127.0), SMAASearchLength(searchTex, e.gr, 0.0), 3.25);
-    return SMAAMad(params.ScreenParams.w, offset, texcoord.y);
-}
-
-static float SMAASearchYDown(constant SMAAParams& params,
-                             texture2d<float> edgesTex,
-                             texture2d<float> searchTex,
-                             float2 texcoord,
-                             float end)
-{
-    float2 e = float2(1.0, 0.0);
-
-    while (texcoord.y < end && e.r > 0.8281 && e.g == 0.0)
+    if ((lineB & 1u) == 0u || (crossB & 5u) != 0u)
     {
-        e = edgesTex.sample(SMAASampler, texcoord, level(0.0)).rg;
-        texcoord = SMAAMad(float2(0.0, 2.0), params.ScreenParams.zw, texcoord);
+        crossings.y = SMAACrossingCode(crossB, 0u);
+    }
+    else if ((lineB & 2u) == 0u || (crossB & 10u) != 0u)
+    {
+        count.y = 1.0;
+        crossings.y = SMAACrossingCode(crossB, 1u);
+    }
+    else
+    {
+        count.y = 2.0;
     }
 
-    float offset = SMAAMad(-(255.0 / 127.0), SMAASearchLength(searchTex, e.gr, 0.5), 3.25);
-    return SMAAMad(-params.ScreenParams.w, offset, texcoord.y);
+    float2 ends = float2(SMAAMad(pixelSize, 3.25 - count.x, pos.x),
+                         SMAAMad(-pixelSize, 3.25 - count.y, pos.y));
+
+    // The search ran out of steps, so the crossing is one pixel past the last tap.
+    if (count.y == 2.0)
+    {
+        crossings.y = rint(4.0 * SMAASearchTap(edgesTex, ends.y + pixelSize, across, vertical).x);
+    }
+
+    return abs(rint(SMAAMad(float2(size, size), ends, -float2(pixcoord, pixcoord))));
 }
 
-static float2 SMAAArea(texture2d<float> areaTex, float2 dist, float e1, float e2, float offset)
+static float2 SMAAArea(texture2d<float> areaTex, float2 dist, float2 crossings, float offset)
 {
-    // Rounding prevents precision errors of bilinear filtering.
-    float2 texcoord = SMAAMad(float2(SMAA_AREATEX_MAX_DISTANCE, SMAA_AREATEX_MAX_DISTANCE),
-                              rint(4.0 * float2(e1, e2)),
-                              dist);
+    float2 texcoord = SMAAMad(float2(SMAA_AREATEX_MAX_DISTANCE, SMAA_AREATEX_MAX_DISTANCE), crossings, sqrt(dist));
 
     texcoord = SMAAMad(SMAA_AREATEX_PIXEL_SIZE, texcoord, 0.5 * SMAA_AREATEX_PIXEL_SIZE);
     texcoord.y = SMAAMad(SMAA_AREATEX_SUBTEX_SIZE, offset, texcoord.y);
@@ -649,7 +695,6 @@ static float4 SMAABlendingWeightCalculationPS(constant SMAAParams& params,
                                               float2 e,
                                               texture2d<float> edgesTex,
                                               texture2d<float> areaTex,
-                                              texture2d<float> searchTex,
                                               float4 subsampleIndices)
 {
     float4 weights = float4(0.0, 0.0, 0.0, 0.0);
@@ -665,29 +710,15 @@ static float4 SMAABlendingWeightCalculationPS(constant SMAAParams& params,
         // horizontal/vertical processing.
         if (weights.r == -weights.g)
         {
-            float2 d;
+            float2 crossings;
+            float2 d = SMAASearchLine(edgesTex, offset[0].xz, offset[2].xy, offset[0].y,
+                                      pixcoord.x, params.ScreenParams.x, pixelSize.x, false, crossings);
 
-            float3 coords;
-            coords.x = SMAASearchXLeft(params, edgesTex, searchTex, offset[0].xy, offset[2].x);
-            coords.y = offset[1].y;
-            d.x = coords.x;
+            weights.rg = SMAAArea(areaTex, d, crossings, subsampleIndices.y);
 
-            float e1 = edgesTex.sample(SMAASampler, coords.xy, level(0.0)).r;
-
-            coords.z = SMAASearchXRight(params, edgesTex, searchTex, offset[0].zw, offset[2].y);
-            d.y = coords.z;
-
-            d = abs(rint(SMAAMad(params.ScreenParams.xx, d, -pixcoord.xx)));
-
-            float2 sqrtD = sqrt(d);
-
-            float e2 = edgesTex.sample(SMAASampler, coords.zy + float2(1.0, 0.0) * pixelSize, level(0.0)).r;
-
-            weights.rg = SMAAArea(areaTex, sqrtD, e1, e2, subsampleIndices.y);
-
-            coords.y = texcoord.y;
+            float2 ends = (pixcoord.xx + float2(-d.x, d.y)) * pixelSize.x;
             float2 horizontalWeights = weights.rg;
-            SMAADetectHorizontalCornerPattern(params, edgesTex, horizontalWeights, coords.xyzy, d);
+            SMAADetectHorizontalCornerPattern(params, edgesTex, horizontalWeights, float4(ends.x, texcoord.y, ends.y, texcoord.y), d);
             weights.rg = horizontalWeights;
         }
         else
@@ -699,29 +730,15 @@ static float4 SMAABlendingWeightCalculationPS(constant SMAAParams& params,
     if (e.r > 0.0)
     {
         // Edge at west.
-        float2 d;
+        float2 crossings;
+        float2 d = SMAASearchLine(edgesTex, offset[1].yw, offset[2].zw, offset[1].x,
+                                  pixcoord.y, params.ScreenParams.y, pixelSize.y, true, crossings);
 
-        float3 coords;
-        coords.y = SMAASearchYUp(params, edgesTex, searchTex, offset[1].xy, offset[2].z);
-        coords.x = offset[0].x;
-        d.x = coords.y;
+        weights.ba = SMAAArea(areaTex, d, crossings, subsampleIndices.x);
 
-        float e1 = edgesTex.sample(SMAASampler, coords.xy, level(0.0)).g;
-
-        coords.z = SMAASearchYDown(params, edgesTex, searchTex, offset[1].zw, offset[2].w);
-        d.y = coords.z;
-
-        d = abs(rint(SMAAMad(params.ScreenParams.yy, d, -pixcoord.yy)));
-
-        float2 sqrtD = sqrt(d);
-
-        float e2 = edgesTex.sample(SMAASampler, coords.xz + float2(0.0, 1.0) * pixelSize, level(0.0)).g;
-
-        weights.ba = SMAAArea(areaTex, sqrtD, e1, e2, subsampleIndices.x);
-
-        coords.x = texcoord.x;
+        float2 ends = (pixcoord.yy + float2(-d.x, d.y)) * pixelSize.y;
         float2 verticalWeights = weights.ba;
-        SMAADetectVerticalCornerPattern(params, edgesTex, verticalWeights, coords.xyxz, d);
+        SMAADetectVerticalCornerPattern(params, edgesTex, verticalWeights, float4(texcoord.x, ends.x, texcoord.x, ends.y), d);
         weights.ba = verticalWeights;
     }
 
@@ -891,9 +908,14 @@ kernel void SMAAEdgeDetectionCS(uint2 groupID [[threadgroup_position_in_grid]],
         int2 q = int2(k & 1, k >> 1);
         int2 p = origin + q;
 
-        if (p.x < size.x && p.y < size.y)
+        int center = (q.y + 1) * 3 + q.x + 1;
+        float3 c = block[center];
+        float2 delta = float2(SMAAMetric(params, c, block[center - 1]), SMAAMetric(params, c, block[center - 3]));
+        float threshold = SMAAAdaptiveThreshold(params, c);
+
+        if (max(delta.x, delta.y) >= threshold && p.x < size.x && p.y < size.y)
         {
-            float2 edges = SMAAColorEdgeDetectionQuad(params, p, q, block, ColorTexGamma);
+            float2 edges = SMAAColorEdgeDetectionQuad(params, p, q, block, delta, threshold, ColorTexGamma);
             SMAAStoreEdges(p, quad + q, edges, edgeMask, EdgesTexRW);
         }
     }
@@ -957,80 +979,90 @@ kernel void SMAAEdgeDetectionLowContrastCS(uint2 groupID [[threadgroup_position_
     }
 }
 
-// Compacts the edge pixels of one 32x16 tile by scanning the bits of its mask,
+// Appends the pixels whose bits are set in mask to the active list. word is the
+// thread's index into the tile's mask words, edges the 2-bit edge code.
+static void SMAAAppendPixels(threadgroup uint* activePixels, uint mask, uint word, uint edges, uint slot)
+{
+    while (mask != 0u)
+    {
+        uint bit = ctz(mask);
+        mask &= mask - 1u;
+        activePixels[slot] = (word * 16u + (bit >> 1u)) | (edges << 16u);
+        ++slot;
+    }
+}
+
+// Compacts the edge pixels of one 32x32 tile by scanning the bits of its mask,
 // then runs the weight calculation on those pixels only.
 kernel void SMAABlendWeightsCS(uint2 groupID [[threadgroup_position_in_grid]],
                                uint threadID [[thread_index_in_threadgroup]],
                                constant SMAAParams& params [[buffer(0)]],
                                texture2d<float> EdgesTex [[texture(2)]],
                                texture2d<float> AreaLUT [[texture(4)]],
-                               texture2d<float> SearchLUT [[texture(5)]],
                                texture2d<int> EdgeMaskTex [[texture(6)]],
                                texture2d<float, access::write> BlendTexRW [[texture(8)]])
 {
     // Tile-linear pixel id in bits 0-15, 2-bit edge code in bits 16-17.
     threadgroup uint activePixels[SMAA_ACTIVE_SLOTS];
-    // Pixels with a north edge in bits 0-15, west-only pixels in bits 16-31.
-    threadgroup atomic_uint activeCounts;
+    // Pixels with both edges in bits 0-15, north-only pixels in bits 16-31.
+    threadgroup atomic_uint northCounts;
+    threadgroup atomic_uint westCount;
 
     if (threadID == 0u)
     {
-        atomic_store_explicit(&activeCounts, 0u, memory_order_relaxed);
+        atomic_store_explicit(&northCounts, 0u, memory_order_relaxed);
+        atomic_store_explicit(&westCount, 0u, memory_order_relaxed);
     }
 
-    // One mask word (16 pixels) per thread for the first 32 threads.
+    // One mask word (16 pixels) per thread for the first 64 threads. The lower
+    // edge tile can lie outside the screen.
     uint mask = 0u;
-    if (threadID < SMAA_EDGE_MASK_WORDS)
+    uint maskRow = groupID.y * 2u + threadID / SMAA_EDGE_MASK_WORDS;
+    if (threadID < SMAA_BLEND_MASK_WORDS && maskRow * SMAA_TILE_SIZE_Y < uint(params.ScreenParams.y))
     {
-        uint2 maskCoord = uint2(groupID.x * SMAA_EDGE_MASK_WORDS + threadID, groupID.y);
+        uint2 maskCoord = uint2(groupID.x * SMAA_EDGE_MASK_WORDS + threadID % SMAA_EDGE_MASK_WORDS, maskRow);
         mask = uint(EdgeMaskTex.read(maskCoord).r);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
+    // The three kinds of pixels do different work: both edges can start a
+    // diagonal in either direction, north-only pixels skip part of that and the
+    // vertical search, west-only pixels skip everything but the vertical search.
+    // Sorting the list by kind keeps threads that run together on the same branch.
+    uint north = (mask >> 1u) & 0x55555555u;
+    uint west = mask & 0x55555555u;
+    uint both = north & west;
+    north &= ~both;
+    west &= ~both;
+
+    uint northBase = 0u;
+    uint westBase = 0u;
     if (mask != 0u)
     {
-        // North-edge pixels fill the list from the front and west-only pixels
-        // from the back, which keeps threads that run together on the same
-        // branch. The two never overlap because a pixel is in only one of them.
-        uint north = (mask >> 1u) & 0x55555555u;
-        uint west = mask & 0x55555555u & ~north;
-
-        uint base = atomic_fetch_add_explicit(&activeCounts,
-                                              popcount(north) | (popcount(west) << 16u),
+        northBase = atomic_fetch_add_explicit(&northCounts,
+                                              popcount(both) | (popcount(north) << 16u),
                                               memory_order_relaxed);
-
-        uint slot = base & 0xFFFFu;
-        while (north != 0u)
-        {
-            uint bit = ctz(north);
-            north &= north - 1u;
-            activePixels[slot] = (threadID * 16u + (bit >> 1u)) | (((mask >> bit) & 3u) << 16u);
-            ++slot;
-        }
-
-        slot = SMAA_ACTIVE_SLOTS - 1u - (base >> 16u);
-        while (west != 0u)
-        {
-            uint bit = ctz(west);
-            west &= west - 1u;
-            activePixels[slot] = (threadID * 16u + (bit >> 1u)) | (1u << 16u);
-            --slot;
-        }
+        westBase = atomic_fetch_add_explicit(&westCount, popcount(west), memory_order_relaxed);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Every thread drains the list with a stride equal to the thread count.
-    uint counts = atomic_load_explicit(&activeCounts, memory_order_relaxed);
-    uint northCount = counts & 0xFFFFu;
-    uint activeCount = northCount + (counts >> 16u);
+    uint counts = atomic_load_explicit(&northCounts, memory_order_relaxed);
+    uint bothCount = counts & 0xFFFFu;
+    uint northEnd = bothCount + (counts >> 16u);
+    uint activeCount = northEnd + atomic_load_explicit(&westCount, memory_order_relaxed);
 
+    SMAAAppendPixels(activePixels, both, threadID, 3u, northBase & 0xFFFFu);
+    SMAAAppendPixels(activePixels, north, threadID, 2u, bothCount + (northBase >> 16u));
+    SMAAAppendPixels(activePixels, west, threadID, 1u, northEnd + westBase);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Every thread drains the list with a stride equal to the thread count.
     for (uint index = threadID; index < activeCount; index += SMAA_BLEND_THREADS)
     {
-        uint slot = index < northCount ? index : SMAA_ACTIVE_SLOTS - 1u - (index - northCount);
-        uint entry = activePixels[slot];
+        uint entry = activePixels[index];
         uint id = entry & 0xFFFFu;
-        uint2 pos = groupID * uint2(SMAA_TILE_SIZE_X, SMAA_TILE_SIZE_Y) +
-                    uint2(id % SMAA_TILE_SIZE_X, id / SMAA_TILE_SIZE_X);
+        uint2 pos = groupID * SMAA_BLEND_TILE_SIZE +
+                    uint2(id % SMAA_BLEND_TILE_SIZE, id / SMAA_BLEND_TILE_SIZE);
 
         float2 e = float2(float((entry >> 16u) & 1u), float((entry >> 17u) & 1u));
         float2 pixcoord = float2(pos) + 0.5;
@@ -1045,7 +1077,6 @@ kernel void SMAABlendWeightsCS(uint2 groupID [[threadgroup_position_in_grid]],
                                                          e,
                                                          EdgesTex,
                                                          AreaLUT,
-                                                         SearchLUT,
                                                          float4(0.0, 0.0, 0.0, 0.0));
         BlendTexRW.write(weights, pos);
     }

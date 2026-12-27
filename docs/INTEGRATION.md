@@ -19,16 +19,16 @@ Ports for WebGPU, GLSL, Metal, Unity and Unreal are in `SMAA/Ports/`. Everything
 | `BlendTex` | `R8G8B8A8_UNORM` | screen size | Blend weights and coverage |
 | `EdgeMaskTex` | `R32_SINT` | `ceil(width/32)*32` x `ceil(height/16)` | 2-bit-per-pixel tile mask |
 | `AreaLUT` | `R8G8_UNORM` | 160x560 | SMAA area lookup table |
-| `SearchLUT` | `R8_UNORM` | 64x16 | SMAA search lookup table |
 
-Create the color resource as a typeless format (for example `R8G8B8A8_TYPELESS`) and make both color views from it. A 10-bit source can use `R10G10B10A2_UNORM` for the gamma view and an sRGB view for resolve. Do not enable sRGB on either LUT. Area uses linear filtering; search uses point/load access, so its sampler state does not affect the result.
+Create the color resource as a typeless format (for example `R8G8B8A8_TYPELESS`) and make both color views from it. A 10-bit source can use `R10G10B10A2_UNORM` for the gamma view and an sRGB view for resolve. Do not enable sRGB on `AreaLUT`; it uses linear filtering.
 
 `BlendTex` must be cleared each frame or otherwise fully initialized: the blend pass writes only active pixels, while resolve samples the whole texture. `EdgesTex` must also be cleared each frame: it receives only edge pixels, but the blend pass's horizontal and vertical searches sample neighboring texels along each line, and non-edge neighbors must read zero. `EdgeMaskTex` is fully rewritten by the edge pass and does not need a clear.
 
-The supplied LUT binaries are:
+The supplied LUT is:
 
 - `SMAA/AreaTex.rg8`: 160x560, two bytes per pixel (R = area X, G = area Y).
-- `SMAA/SearchTex.r8`: 64x16, one byte per pixel.
+
+`SMAA/SearchTex.r8` is only there for the original SMAA in the demo. The optimized shader reads the ends of a line from its last search tap and no longer needs it.
 
 ## D3D12 bindings
 
@@ -63,7 +63,7 @@ cbuffer SMAAParams : register(b0)
 | `t2` | `EdgesTex` | SRV, `R8G8_UNORM` |
 | `t3` | `BlendTex` | SRV, `R8G8B8A8_UNORM` |
 | `t4` | `AreaLUT` | SRV, `R8G8_UNORM` |
-| `t5` | `SearchLUT` | SRV, `R8_UNORM` |
+| `t5` | Unused, `SearchLUT` in earlier versions | |
 | `t6` | `EdgeMaskTex` | SRV, `R32_SINT` |
 | `u0` | `EdgesTexRW` | UAV, `R8G8_UNORM` |
 | `u1` | `BlendTexRW` | UAV, `R8G8B8A8_UNORM` |
@@ -76,18 +76,20 @@ The demo uses a root signature with `b0`, a seven-SRV table starting at `t0`, an
 
 ## Dispatch and tile layout
 
-Each group covers a `32x16` pixel tile. The edge pass uses 128 threads (`16x8`, one 2x2 quad per thread); the blend pass uses 64. Both use the same group counts:
+Both passes use groups of 128 threads. An edge group covers a `32x16` pixel tile (`16x8` threads, one 2x2 quad each). A blend group covers `32x32` pixels, which is two edge tiles, so it needs half as many rows:
 
 ```text
-dispatchX = ceil(width  / 32)
-dispatchY = ceil(height / 16)
-EdgeMaskWidth  = dispatchX * 32
-EdgeMaskHeight = dispatchY
+edge pass:   ceil(width / 32), ceil(height / 16)
+blend pass:  ceil(width / 32), ceil(height / 32)
+EdgeMaskWidth  = ceil(width  / 32) * 32
+EdgeMaskHeight = ceil(height / 16)
 ```
+
+Earlier versions dispatched the blend pass with the edge pass counts. That still gives the right image, but half of the groups land below the screen and do nothing.
 
 The tile mask is 32 32-bit words, one word per 16 pixels. Word `w` holds 16 pixels `w*16 .. w*16+15` in tile-linear order, two bits per pixel: bit 0 is the X edge, bit 1 is the Y edge. Word `w` for group `(gx, gy)` is stored at `(gx * 32 + w, gy)`. In-bounds pixels without an edge leave their two bits at zero, so the mask does not need a texture-level clear. Out-of-bounds threads write nothing.
 
-The edge pass writes `EdgesTex` only when an edge is present. The blend pass scans the bits of each mask word, compacts active pixels into a shared list with top-edge pixels first, and drains that list with a thread-count stride. Pixels without edges never run the search or weight calculation.
+The edge pass writes `EdgesTex` only when an edge is present. The blend pass scans the bits of each mask word, compacts active pixels into a shared list sorted by edge type, and drains that list with a thread-count stride. Pixels without edges never run the search or weight calculation.
 
 ## Barrier sequence
 
@@ -148,7 +150,7 @@ The stock `SMAAEdgeDetectionCS` entry point can vary its threshold with the cent
 
 This is the canonical detector, not the low-contrast entry point. It adds one luma dot product and a smoothstep per edge candidate, reads no additional texels, and changes neither the edge texture nor the blend path. When `Options.w = 0`, `SearchParams.x` is used exactly as before. The low-contrast entry point keeps its own `LowContrastParams` thresholds. Tune `AdaptiveParams` on your own content; the defaults were selected on the procedural SDR demo scenes.
 
-The low-contrast mode is roughly 42-48% slower than optimized stock in 3D because it reads a full 3x3 neighborhood per pixel (16 loads per 2x2 quad) and finds more active edges. It uses no blur, smoothing, or sharpening pass. The stock entry point does not call any low-contrast code, so DXC removes it from the stock PSO. Hosts that only use stock SMAA do not need to compile the low-contrast entry point at all; the demo compiles it only when `--low-contrast-edge` is present.
+The low-contrast mode is roughly 47-59% slower than optimized stock in 3D because it reads a full 3x3 neighborhood per pixel (16 loads per 2x2 quad) and finds more active edges. It uses no blur, smoothing, or sharpening pass. The stock entry point does not call any low-contrast code, so DXC removes it from the stock PSO. Hosts that only use stock SMAA do not need to compile the low-contrast entry point at all; the demo compiles it only when `--low-contrast-edge` is present.
 
 ### Compile-time option specialization
 
@@ -203,7 +205,7 @@ dxc -T vs_6_0 -E SMAAFullscreenVS    -spirv -DSMAA_VULKAN=1 SMAA.hlsl
 | 3 | `EdgesTex` sampled image |
 | 4 | `BlendTex` sampled image |
 | 5 | `AreaLUT` sampled image |
-| 6 | `SearchLUT` sampled image |
+| 6 | Unused, `SearchLUT` in earlier versions |
 | 7 | `EdgeMaskTex` sampled image |
 | 8 | `EdgesTexRW` storage image, `rg8` |
 | 9 | `BlendTexRW` storage image, `rgba8` |

@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1200" height="430" viewBox="0 0 1200 430" role="img" aria-labelledby="heroTitle heroDesc">
   <title id="heroTitle">SMAA-ACE: SMAA 1x with Active Compaction of Edges</title>
-  <desc id="heroDesc">A dark banner with the title SMAA-ACE, two magnified pixel grids comparing an aliased edge with an SMAA-blended edge, and the measured 4K result of 0.118 milliseconds versus 0.331 milliseconds.</desc>
+  <desc id="heroDesc">A dark banner with the title SMAA-ACE, two magnified pixel grids comparing an aliased edge with an SMAA-blended edge, and the measured 4K result of 0.112 milliseconds versus 0.338 milliseconds.</desc>
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
       <stop offset="0" stop-color="#0a101c"/>
@@ -33,13 +33,13 @@
 
     <line x1="72" y1="262" x2="646" y2="262" stroke="#243650" stroke-width="1"/>
 
-    <text x="72" y="310" fill="#63e6be" font-size="34" font-weight="700">0.118 ms</text>
+    <text x="72" y="310" fill="#63e6be" font-size="34" font-weight="700">0.112 ms</text>
     <text x="72" y="334" fill="#7f93ad" font-size="14" letter-spacing="0.6">SMAA-ACE · 3840x2160</text>
 
-    <text x="270" y="310" fill="#dbe7f4" font-size="34" font-weight="700">0.331 ms</text>
+    <text x="270" y="310" fill="#dbe7f4" font-size="34" font-weight="700">0.338 ms</text>
     <text x="270" y="334" fill="#7f93ad" font-size="14" letter-spacing="0.6">ORIGINAL 2013 PATH</text>
 
-    <text x="470" y="310" fill="#f4f8fc" font-size="34" font-weight="700">64%</text>
+    <text x="470" y="310" fill="#f4f8fc" font-size="34" font-weight="700">67%</text>
     <text x="470" y="334" fill="#7f93ad" font-size="14" letter-spacing="0.6">LOWER TOTAL TIME</text>
   </g>
 

@@ -1454,7 +1454,7 @@ internal sealed class D3D12Renderer : IDisposable
         _cmd.ResourceBarrierTransition(_edgeMaskTex, ResourceStates.UnorderedAccess, ResourceStates.AllShaderResource);
 
         _cmd.SetPipelineState(_psoBlendCS);
-        _cmd.Dispatch((uint)((_width + 31) / 32), (uint)((_height + 15) / 16), 1);
+        _cmd.Dispatch((uint)((_width + 31) / 32), (uint)((_height + 31) / 32), 1);
         _cmd.ResourceBarrierUnorderedAccessView(_blendTex);
         _cmd.EndQuery(_queryHeap, QueryType.Timestamp, 2);
         _cmd.ResourceBarrierTransition(_blendTex, ResourceStates.UnorderedAccess, ResourceStates.AllShaderResource);

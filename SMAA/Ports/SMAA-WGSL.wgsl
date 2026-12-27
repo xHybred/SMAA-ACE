@@ -26,12 +26,13 @@
         3   edgesTex        rgba8unorm, screen size
         4   blendTex        rgba8unorm, screen size
         5   areaLUT         AreaTex.rg8, 160x560, rg8unorm
-        6   searchLUT       SearchTex.r8, 64x16, r8unorm
         7   edgeMaskTex     r32sint, groupsX * 32 by groupsY
         8   edgesTexRW      storage view of edgesTex
         9   blendTexRW      storage view of blendTex
         10  edgeMaskTexRW   storage view of edgeMaskTex
         11  linearSampler   linear filtering, clamp-to-edge
+
+    Binding 6 is unused.
 
     The edges texture is rgba8unorm because core WebGPU has no rg8unorm
     storage textures. Create the color texture as rgba8unorm with
@@ -43,7 +44,8 @@
            pass (loadOp: 'clear').
         2. Dispatch SMAAEdgeDetectionCS with
            groupsX = ceil(width / 32), groupsY = ceil(height / 16).
-        3. Dispatch SMAABlendWeightsCS with the same group counts.
+        3. Dispatch SMAABlendWeightsCS with
+           groupsX = ceil(width / 32), groupsY = ceil(height / 32).
         4. Draw three vertices with the resolve pass, no culling.
 
     Good starting values:
@@ -88,7 +90,6 @@ struct SMAAParams {
 @group(0) @binding(3) var edgesTex: texture_2d<f32>;
 @group(0) @binding(4) var blendTex: texture_2d<f32>;
 @group(0) @binding(5) var areaLUT: texture_2d<f32>;
-@group(0) @binding(6) var searchLUT: texture_2d<f32>;
 @group(0) @binding(7) var edgeMaskTex: texture_2d<i32>;
 @group(0) @binding(8) var edgesTexRW: texture_storage_2d<rgba8unorm, write>;
 @group(0) @binding(9) var blendTexRW: texture_storage_2d<rgba8unorm, write>;
@@ -106,19 +107,19 @@ const SMAA_LOW_CONTRAST_CMAA_SYNERGY: i32 = 8;
 const SMAA_AREATEX_MAX_DISTANCE: f32 = 16.0;
 const SMAA_AREATEX_MAX_DISTANCE_DIAG: f32 = 20.0;
 const SMAA_AREATEX_PIXEL_SIZE = 1.0 / vec2<f32>(160.0, 560.0);
-const SMAA_SEARCHTEX_SIZE = vec2<f32>(66.0, 33.0);
-const SMAA_SEARCHTEX_PACKED_SIZE = vec2<f32>(64.0, 16.0);
 const SMAA_LOCAL_CONTRAST_ADAPTATION_FACTOR: f32 = 2.0;
 
-// Both compute passes work on 32x16 pixel tiles.
+// The edge pass works on 32x16 pixel tiles.
 const SMAA_TILE_SIZE_X: u32 = 32u;
 const SMAA_TILE_SIZE_Y: u32 = 16u;
 const SMAA_EDGE_MASK_WORDS: u32 = 32u;
-// Upper bound on compacted entries: one slot per pixel of the tile.
-const SMAA_ACTIVE_SLOTS: u32 = SMAA_TILE_SIZE_X * SMAA_TILE_SIZE_Y;
-// The blend pass covers the same tile with fewer threads. Most tiles are
-// empty, so launching threads is a large part of the cost of a sparse frame.
-const SMAA_BLEND_THREADS: u32 = 64u;
+// The blend pass takes two edge tiles at once, one above the other. Most tiles
+// are empty, so launching threads is a large part of the cost of a sparse frame.
+const SMAA_BLEND_TILE_SIZE: u32 = 32u;
+const SMAA_BLEND_MASK_WORDS: u32 = SMAA_EDGE_MASK_WORDS * 2u;
+const SMAA_BLEND_THREADS: u32 = 128u;
+// Upper bound on compacted entries: one slot per pixel of the blend tile.
+const SMAA_ACTIVE_SLOTS: u32 = SMAA_BLEND_TILE_SIZE * SMAA_BLEND_TILE_SIZE;
 
 /*=============================================================================
     Edge detection
@@ -157,18 +158,12 @@ fn SMAAAdaptiveThreshold(center: vec3<f32>) -> f32 {
 }
 
 // Exact-center edge detection. q is the pixel inside the quad, p its screen
-// position.
-fn SMAAColorEdgeDetectionQuad(p: vec2<i32>, q: vec2<i32>) -> vec2<f32> {
+// position. delta holds the pixel's left and top differences, at least one of
+// which reached the threshold.
+fn SMAAColorEdgeDetectionQuad(p: vec2<i32>, q: vec2<i32>, delta: vec2<f32>, threshold: f32) -> vec2<f32> {
     let center = (q.y + 1) * 3 + q.x + 1;
     let c = block[center];
-    let threshold = SMAAAdaptiveThreshold(c);
-
-    let delta = vec2<f32>(SMAAMetric(c, block[center - 1]), SMAAMetric(c, block[center - 3]));
     let edges = step(vec2<f32>(threshold), delta);
-
-    if (edges.x + edges.y <= 0.0) {
-        return vec2<f32>(0.0);
-    }
 
     // One of each opposing pair is already in the block.
     var cLeftLeft: vec3<f32>;
@@ -393,71 +388,122 @@ fn SMAACalculateDiagWeights(texcoord: vec2<f32>, pixcoord: vec2<f32>, e: vec2<f3
     return weights;
 }
 
-fn SMAASearchLength(e: vec2<f32>, offset: f32) -> f32 {
-    var scale = SMAA_SEARCHTEX_SIZE * vec2<f32>(0.5, -1.0);
-    var bias = SMAA_SEARCHTEX_SIZE * vec2<f32>(offset, 1.0);
-    scale += vec2<f32>(-1.0, 1.0);
-    bias += vec2<f32>(0.5, -0.5);
-    scale /= SMAA_SEARCHTEX_PACKED_SIZE;
-    bias /= SMAA_SEARCHTEX_PACKED_SIZE;
-    return textureSampleLevel(searchLUT, linearSampler, scale * e + bias, 0.0).r;
+// One search tap. x is the crossing edge, y the edge along the line, for both
+// orientations. The tap sits between four texels, so it covers two pixels of the
+// line and the row (or column) next to it.
+fn SMAASearchTap(along: f32, across: f32, vertical: bool) -> vec2<f32> {
+    if (vertical) {
+        return SMAASampleEdges(vec2<f32>(across, along)).gr;
+    }
+    return SMAASampleEdges(vec2<f32>(along, across));
 }
 
-fn SMAASearchXLeft(start: vec2<f32>, end: f32) -> f32 {
-    var texcoord = start;
-    var e = vec2<f32>(0.0, 1.0);
+// Recovers the four texels behind a filtered search tap. Their weights are 21, 7,
+// 3 and 1 out of 32, so every combination gives a different sum. Bits: 0 = near
+// pixel, 1 = far pixel, 2 and 3 = the same two pixels in the neighboring line.
+fn SMAADecodeTap(value: f32) -> u32 {
+    var rest = i32(value * 32.0 + 0.5);
+    var bits = 0u;
 
-    while (texcoord.x > end && e.g > 0.8281 && e.r == 0.0) {
-        e = SMAASampleEdges(texcoord);
-        texcoord.x -= 2.0 * params.screen.z;
+    if (rest >= 21) { bits |= 1u; rest -= 21; }
+    if (rest >= 7) { bits |= 2u; rest -= 7; }
+    if (rest >= 3) { bits |= 4u; rest -= 3; }
+    if (rest >= 1) { bits |= 8u; }
+
+    return bits;
+}
+
+// Crossing code of the near (shift 0) or far (shift 1) pixel: 0, 1, 3 or 4, which
+// is the row or column of the area texture.
+fn SMAACrossingCode(crossing: u32, shift: u32) -> f32 {
+    return f32(3u * ((crossing >> shift) & 1u) + ((crossing >> (shift + 2u)) & 1u));
+}
+
+struct SMAALine {
+    // Distance to each end in pixels.
+    dist: vec2<f32>,
+    // Crossing code at each end.
+    crossings: vec2<f32>,
+}
+
+// Follows a line in both directions at once. Running the two searches in one loop
+// costs as much as the longer one instead of the sum. The last tap already holds
+// the crossing edges, so the ends need no search texture and no extra fetch.
+//
+// start, end: first and last tap positions along the line, x = left or up, y =
+// right or down. across: tap position on the other axis.
+fn SMAASearchLine(start: vec2<f32>,
+                  end: vec2<f32>,
+                  across: f32,
+                  pixcoord: f32,
+                  size: f32,
+                  pixelSize: f32,
+                  vertical: bool) -> SMAALine {
+    var tapA = vec2<f32>(0.0, 1.0);
+    var tapB = vec2<f32>(0.0, 1.0);
+    var pos = start;
+    var goA = pos.x > end.x;
+    var goB = pos.y < end.y;
+
+    while (goA || goB) {
+        if (goA) {
+            tapA = SMAASearchTap(pos.x, across, vertical);
+            pos.x -= 2.0 * pixelSize;
+        }
+        if (goB) {
+            tapB = SMAASearchTap(pos.y, across, vertical);
+            pos.y += 2.0 * pixelSize;
+        }
+
+        // Both pixels must have the edge (0.875) and nothing may cross it.
+        goA = goA && pos.x > end.x && tapA.y > 0.8281 && tapA.x == 0.0;
+        goB = goB && pos.y < end.y && tapB.y > 0.8281 && tapB.x == 0.0;
     }
 
-    let offset = 3.25 - (255.0 / 127.0) * SMAASearchLength(e, 0.0);
-    return params.screen.z * offset + texcoord.x;
-}
+    let crossA = SMAADecodeTap(tapA.x);
+    let lineA = SMAADecodeTap(tapA.y);
+    let crossB = SMAADecodeTap(tapB.x);
+    let lineB = SMAADecodeTap(tapB.y);
 
-fn SMAASearchXRight(start: vec2<f32>, end: f32) -> f32 {
-    var texcoord = start;
-    var e = vec2<f32>(0.0, 1.0);
+    // Pixels of the last tap that still belong to the line. A crossing edge lies
+    // on the left or top side of its pixel, so the two directions differ.
+    var count = vec2<f32>(0.0);
+    var crossings = vec2<f32>(0.0);
 
-    while (texcoord.x < end && e.g > 0.8281 && e.r == 0.0) {
-        e = SMAASampleEdges(texcoord);
-        texcoord.x += 2.0 * params.screen.z;
+    if ((lineA & 1u) != 0u) {
+        if ((crossA & 5u) != 0u) {
+            count.x = 1.0;
+            crossings.x = SMAACrossingCode(crossA, 0u);
+        } else if ((lineA & 2u) != 0u) {
+            count.x = 2.0;
+            crossings.x = SMAACrossingCode(crossA, 1u);
+        } else {
+            count.x = 1.0;
+        }
     }
 
-    let offset = 3.25 - (255.0 / 127.0) * SMAASearchLength(e, 0.5);
-    return -params.screen.z * offset + texcoord.x;
-}
-
-fn SMAASearchYUp(start: vec2<f32>, end: f32) -> f32 {
-    var texcoord = start;
-    var e = vec2<f32>(1.0, 0.0);
-
-    while (texcoord.y > end && e.r > 0.8281 && e.g == 0.0) {
-        e = SMAASampleEdges(texcoord);
-        texcoord.y -= 2.0 * params.screen.w;
+    if ((lineB & 1u) == 0u || (crossB & 5u) != 0u) {
+        crossings.y = SMAACrossingCode(crossB, 0u);
+    } else if ((lineB & 2u) == 0u || (crossB & 10u) != 0u) {
+        count.y = 1.0;
+        crossings.y = SMAACrossingCode(crossB, 1u);
+    } else {
+        count.y = 2.0;
     }
 
-    let offset = 3.25 - (255.0 / 127.0) * SMAASearchLength(e.gr, 0.0);
-    return params.screen.w * offset + texcoord.y;
-}
+    let ends = vec2<f32>(pixelSize * (3.25 - count.x) + pos.x,
+                         -pixelSize * (3.25 - count.y) + pos.y);
 
-fn SMAASearchYDown(start: vec2<f32>, end: f32) -> f32 {
-    var texcoord = start;
-    var e = vec2<f32>(1.0, 0.0);
-
-    while (texcoord.y < end && e.r > 0.8281 && e.g == 0.0) {
-        e = SMAASampleEdges(texcoord);
-        texcoord.y += 2.0 * params.screen.w;
+    // The search ran out of steps, so the crossing is one pixel past the last tap.
+    if (count.y == 2.0) {
+        crossings.y = round(4.0 * SMAASearchTap(ends.y + pixelSize, across, vertical).x);
     }
 
-    let offset = 3.25 - (255.0 / 127.0) * SMAASearchLength(e.gr, 0.5);
-    return -params.screen.w * offset + texcoord.y;
+    return SMAALine(abs(round(size * ends - pixcoord)), crossings);
 }
 
-fn SMAAArea(dist: vec2<f32>, e1: f32, e2: f32) -> vec2<f32> {
-    // Rounding prevents precision errors of bilinear filtering.
-    let texcoord = SMAA_AREATEX_MAX_DISTANCE * round(4.0 * vec2<f32>(e1, e2)) + dist;
+fn SMAAArea(dist: vec2<f32>, crossings: vec2<f32>) -> vec2<f32> {
+    let texcoord = SMAA_AREATEX_MAX_DISTANCE * crossings + sqrt(dist);
     return textureSampleLevel(areaLUT,
                               linearSampler,
                               SMAA_AREATEX_PIXEL_SIZE * texcoord + 0.5 * SMAA_AREATEX_PIXEL_SIZE,
@@ -527,15 +573,12 @@ fn SMAABlendingWeightCalculation(texcoord: vec2<f32>, pixcoord: vec2<f32>, edges
         // Diagonals take priority; if a diagonal was found, skip the
         // horizontal/vertical processing.
         if (diag.r == -diag.g) {
-            let left = SMAASearchXLeft(offset0.xy, offset2.x);
-            let right = SMAASearchXRight(offset0.zw, offset2.y);
-            let d = abs(round(params.screen.xx * vec2<f32>(left, right) - pixcoord.xx));
+            let line = SMAASearchLine(offset0.xz, offset2.xy, offset0.y,
+                                      pixcoord.x, params.screen.x, pixelSize.x, false);
+            let ends = (pixcoord.xx + vec2<f32>(-line.dist.x, line.dist.y)) * pixelSize.x;
 
-            let e1 = SMAASampleEdges(vec2<f32>(left, offset1.y)).r;
-            let e2 = SMAASampleEdges(vec2<f32>(right, offset1.y) + vec2<f32>(1.0, 0.0) * pixelSize).r;
-
-            let area = SMAAArea(sqrt(d), e1, e2) *
-                       SMAAHorizontalCornerFactor(vec4<f32>(left, texcoord.y, right, texcoord.y), d);
+            let area = SMAAArea(line.dist, line.crossings) *
+                       SMAAHorizontalCornerFactor(vec4<f32>(ends.x, texcoord.y, ends.y, texcoord.y), line.dist);
             weights = vec4<f32>(area, 0.0, 0.0);
         } else {
             weights = vec4<f32>(diag, 0.0, 0.0);
@@ -545,15 +588,12 @@ fn SMAABlendingWeightCalculation(texcoord: vec2<f32>, pixcoord: vec2<f32>, edges
 
     if (e.r > 0.0) {
         // Edge at west.
-        let top = SMAASearchYUp(offset1.xy, offset2.z);
-        let bottom = SMAASearchYDown(offset1.zw, offset2.w);
-        let d = abs(round(params.screen.yy * vec2<f32>(top, bottom) - pixcoord.yy));
+        let line = SMAASearchLine(offset1.yw, offset2.zw, offset1.x,
+                                  pixcoord.y, params.screen.y, pixelSize.y, true);
+        let ends = (pixcoord.yy + vec2<f32>(-line.dist.x, line.dist.y)) * pixelSize.y;
 
-        let e1 = SMAASampleEdges(vec2<f32>(offset0.x, top)).g;
-        let e2 = SMAASampleEdges(vec2<f32>(offset0.x, bottom) + vec2<f32>(0.0, 1.0) * pixelSize).g;
-
-        let area = SMAAArea(sqrt(d), e1, e2) *
-                   SMAAVerticalCornerFactor(vec4<f32>(texcoord.x, top, texcoord.x, bottom), d);
+        let area = SMAAArea(line.dist, line.crossings) *
+                   SMAAVerticalCornerFactor(vec4<f32>(texcoord.x, ends.x, texcoord.x, ends.y), line.dist);
         weights = vec4<f32>(weights.rg, area);
     }
 
@@ -569,8 +609,9 @@ fn SMAABlendingWeightCalculation(texcoord: vec2<f32>, pixcoord: vec2<f32>, edges
 var<workgroup> edgeMask: array<atomic<u32>, SMAA_EDGE_MASK_WORDS>;
 // Tile-linear pixel id in bits 0-15, 2-bit edge code in bits 16-17.
 var<workgroup> activePixels: array<u32, SMAA_ACTIVE_SLOTS>;
-// Pixels with a north edge in bits 0-15, west-only pixels in bits 16-31.
-var<workgroup> activeCounts: atomic<u32>;
+// Pixels with both edges in bits 0-15, north-only pixels in bits 16-31.
+var<workgroup> northCounts: atomic<u32>;
+var<workgroup> westCount: atomic<u32>;
 
 // Writes one pixel's edges and adds them to the tile mask. tilePos is the
 // pixel position inside the tile.
@@ -619,8 +660,13 @@ fn SMAAEdgeDetectionCS(@builtin(workgroup_id) groupID: vec3<u32>,
     for (var k = 0; k < 4; k++) {
         let q = vec2<i32>(k & 1, k >> 1u);
         let p = origin + q;
-        if (p.x < size.x && p.y < size.y) {
-            SMAAStoreEdges(p, quadPos + q, SMAAColorEdgeDetectionQuad(p, q));
+        let center = (q.y + 1) * 3 + q.x + 1;
+        let c = block[center];
+        let delta = vec2<f32>(SMAAMetric(c, block[center - 1]), SMAAMetric(c, block[center - 3]));
+        let threshold = SMAAAdaptiveThreshold(c);
+
+        if (max(delta.x, delta.y) >= threshold && p.x < size.x && p.y < size.y) {
+            SMAAStoreEdges(p, quadPos + q, SMAAColorEdgeDetectionQuad(p, q, delta, threshold));
         }
     }
 
@@ -653,59 +699,67 @@ fn SMAAEdgeDetectionLowContrastCS(@builtin(workgroup_id) groupID: vec3<u32>,
     SMAAStoreEdgeMask(groupID.xy, threadID);
 }
 
-// Compacts the edge pixels of one 32x16 tile by scanning the bits of its mask,
+// Appends the pixels whose bits are set in mask to the active list. word is the
+// thread's index into the tile's mask words, edges the 2-bit edge code.
+fn SMAAAppendPixels(pixels: u32, word: u32, edges: u32, first: u32) {
+    var mask = pixels;
+    var slot = first;
+    while (mask != 0u) {
+        let bit = countTrailingZeros(mask);
+        mask &= mask - 1u;
+        activePixels[slot] = (word * 16u + (bit >> 1u)) | (edges << 16u);
+        slot += 1u;
+    }
+}
+
+// Compacts the edge pixels of one 32x32 tile by scanning the bits of its mask,
 // then runs the weight calculation on those pixels only.
 @compute @workgroup_size(SMAA_BLEND_THREADS)
 fn SMAABlendWeightsCS(@builtin(workgroup_id) groupID: vec3<u32>,
                       @builtin(local_invocation_index) threadID: u32) {
-    // One mask word (16 pixels) per thread for the first 32 threads.
-    if (threadID < SMAA_EDGE_MASK_WORDS) {
-        let maskCoord = vec2<u32>(groupID.x * SMAA_EDGE_MASK_WORDS + threadID, groupID.y);
-        let mask = bitcast<u32>(textureLoad(edgeMaskTex, maskCoord, 0).r);
+    // One mask word (16 pixels) per thread for the first 64 threads. The lower
+    // edge tile can lie outside the screen.
+    var mask = 0u;
+    let maskRow = groupID.y * 2u + threadID / SMAA_EDGE_MASK_WORDS;
+    if (threadID < SMAA_BLEND_MASK_WORDS && maskRow * SMAA_TILE_SIZE_Y < u32(params.screen.y)) {
+        let maskCoord = vec2<u32>(groupID.x * SMAA_EDGE_MASK_WORDS + threadID % SMAA_EDGE_MASK_WORDS, maskRow);
+        mask = bitcast<u32>(textureLoad(edgeMaskTex, maskCoord, 0).r);
+    }
 
-        if (mask != 0u) {
-            // North-edge pixels fill the list from the front and west-only
-            // pixels from the back, which keeps threads that run together on
-            // the same branch. The two never overlap because a pixel is in only
-            // one of them.
-            var north = (mask >> 1u) & 0x55555555u;
-            var west = mask & 0x55555555u & ~north;
+    // The three kinds of pixels do different work: both edges can start a
+    // diagonal in either direction, north-only pixels skip part of that and the
+    // vertical search, west-only pixels skip everything but the vertical search.
+    // Sorting the list by kind keeps threads that run together on the same branch.
+    let allNorth = (mask >> 1u) & 0x55555555u;
+    let allWest = mask & 0x55555555u;
+    let both = allNorth & allWest;
+    let north = allNorth & ~both;
+    let west = allWest & ~both;
 
-            let base = atomicAdd(&activeCounts, countOneBits(north) | (countOneBits(west) << 16u));
-
-            var slot = base & 0xFFFFu;
-            while (north != 0u) {
-                let bit = countTrailingZeros(north);
-                north &= north - 1u;
-                activePixels[slot] = (threadID * 16u + (bit >> 1u)) | (((mask >> bit) & 3u) << 16u);
-                slot += 1u;
-            }
-
-            slot = SMAA_ACTIVE_SLOTS - 1u - (base >> 16u);
-            while (west != 0u) {
-                let bit = countTrailingZeros(west);
-                west &= west - 1u;
-                activePixels[slot] = (threadID * 16u + (bit >> 1u)) | (1u << 16u);
-                slot -= 1u;
-            }
-        }
+    var northBase = 0u;
+    var westBase = 0u;
+    if (mask != 0u) {
+        northBase = atomicAdd(&northCounts, countOneBits(both) | (countOneBits(north) << 16u));
+        westBase = atomicAdd(&westCount, countOneBits(west));
     }
     workgroupBarrier();
 
-    // Every thread drains the list with a stride equal to the thread count.
-    let counts = atomicLoad(&activeCounts);
-    let northCount = counts & 0xFFFFu;
-    let activeCount = northCount + (counts >> 16u);
+    let counts = atomicLoad(&northCounts);
+    let bothCount = counts & 0xFFFFu;
+    let northEnd = bothCount + (counts >> 16u);
+    let activeCount = northEnd + atomicLoad(&westCount);
 
+    SMAAAppendPixels(both, threadID, 3u, northBase & 0xFFFFu);
+    SMAAAppendPixels(north, threadID, 2u, bothCount + (northBase >> 16u));
+    SMAAAppendPixels(west, threadID, 1u, northEnd + westBase);
+    workgroupBarrier();
+
+    // Every thread drains the list with a stride equal to the thread count.
     for (var index = threadID; index < activeCount; index += SMAA_BLEND_THREADS) {
-        var slot = index;
-        if (index >= northCount) {
-            slot = SMAA_ACTIVE_SLOTS - 1u - (index - northCount);
-        }
-        let item = activePixels[slot];
+        let item = activePixels[index];
         let id = item & 0xFFFFu;
-        let pos = groupID.xy * vec2<u32>(SMAA_TILE_SIZE_X, SMAA_TILE_SIZE_Y) +
-                  vec2<u32>(id % SMAA_TILE_SIZE_X, id / SMAA_TILE_SIZE_X);
+        let pos = groupID.xy * SMAA_BLEND_TILE_SIZE +
+                  vec2<u32>(id % SMAA_BLEND_TILE_SIZE, id / SMAA_BLEND_TILE_SIZE);
 
         let e = vec2<f32>(f32((item >> 16u) & 1u), f32((item >> 17u) & 1u));
         let pixcoord = vec2<f32>(pos) + 0.5;
