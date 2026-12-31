@@ -529,11 +529,11 @@ static float SMAACrossingCode(uint crossing, uint shift)
 // need no search texture and no extra fetch.
 //
 // start, end: first and last tap positions along the line, x = left or up, y =
-// right or down. across: tap position on the other axis.
+// right or down. across: tap positions on the other axis (x = search, y = crossing).
 static float2 SMAASearchLine(texture2d<float> edgesTex,
                              float2 start,
                              float2 end,
-                             float across,
+                             float2 across,
                              float pixcoord,
                              float size,
                              float pixelSize,
@@ -550,12 +550,12 @@ static float2 SMAASearchLine(texture2d<float> edgesTex,
     {
         if (goA)
         {
-            tapA = SMAASearchTap(edgesTex, pos.x, across, vertical);
+            tapA = SMAASearchTap(edgesTex, pos.x, across.x, vertical);
             pos.x = SMAAMad(-2.0, pixelSize, pos.x);
         }
         if (goB)
         {
-            tapB = SMAASearchTap(edgesTex, pos.y, across, vertical);
+            tapB = SMAASearchTap(edgesTex, pos.y, across.x, vertical);
             pos.y = SMAAMad(2.0, pixelSize, pos.y);
         }
 
@@ -612,7 +612,7 @@ static float2 SMAASearchLine(texture2d<float> edgesTex,
     // The search ran out of steps, so the crossing is one pixel past the last tap.
     if (count.y == 2.0)
     {
-        crossings.y = rint(4.0 * SMAASearchTap(edgesTex, ends.y + pixelSize, across, vertical).x);
+        crossings.y = rint(4.0 * SMAASearchTap(edgesTex, ends.y + pixelSize, across.y, vertical).x);
     }
 
     return abs(rint(SMAAMad(float2(size, size), ends, -float2(pixcoord, pixcoord))));
@@ -711,7 +711,7 @@ static float4 SMAABlendingWeightCalculationPS(constant SMAAParams& params,
         if (weights.r == -weights.g)
         {
             float2 crossings;
-            float2 d = SMAASearchLine(edgesTex, offset[0].xz, offset[2].xy, offset[0].y,
+            float2 d = SMAASearchLine(edgesTex, offset[0].xz, offset[2].xy, float2(offset[0].y, offset[1].y),
                                       pixcoord.x, params.ScreenParams.x, pixelSize.x, false, crossings);
 
             weights.rg = SMAAArea(areaTex, d, crossings, subsampleIndices.y);
@@ -731,7 +731,7 @@ static float4 SMAABlendingWeightCalculationPS(constant SMAAParams& params,
     {
         // Edge at west.
         float2 crossings;
-        float2 d = SMAASearchLine(edgesTex, offset[1].yw, offset[2].zw, offset[1].x,
+        float2 d = SMAASearchLine(edgesTex, offset[1].yw, offset[2].zw, float2(offset[1].x, offset[0].x),
                                   pixcoord.y, params.ScreenParams.y, pixelSize.y, true, crossings);
 
         weights.ba = SMAAArea(areaTex, d, crossings, subsampleIndices.x);
