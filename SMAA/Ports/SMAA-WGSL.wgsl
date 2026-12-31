@@ -431,10 +431,10 @@ struct SMAALine {
 // the crossing edges, so the ends need no search texture and no extra fetch.
 //
 // start, end: first and last tap positions along the line, x = left or up, y =
-// right or down. across: tap position on the other axis.
+// right or down. across: tap positions on the other axis (x = search, y = crossing).
 fn SMAASearchLine(start: vec2<f32>,
                   end: vec2<f32>,
-                  across: f32,
+                  across: vec2<f32>,
                   pixcoord: f32,
                   size: f32,
                   pixelSize: f32,
@@ -447,11 +447,11 @@ fn SMAASearchLine(start: vec2<f32>,
 
     while (goA || goB) {
         if (goA) {
-            tapA = SMAASearchTap(pos.x, across, vertical);
+            tapA = SMAASearchTap(pos.x, across.x, vertical);
             pos.x -= 2.0 * pixelSize;
         }
         if (goB) {
-            tapB = SMAASearchTap(pos.y, across, vertical);
+            tapB = SMAASearchTap(pos.y, across.x, vertical);
             pos.y += 2.0 * pixelSize;
         }
 
@@ -496,7 +496,7 @@ fn SMAASearchLine(start: vec2<f32>,
 
     // The search ran out of steps, so the crossing is one pixel past the last tap.
     if (count.y == 2.0) {
-        crossings.y = round(4.0 * SMAASearchTap(ends.y + pixelSize, across, vertical).x);
+        crossings.y = round(4.0 * SMAASearchTap(ends.y + pixelSize, across.y, vertical).x);
     }
 
     return SMAALine(abs(round(size * ends - pixcoord)), crossings);
@@ -573,7 +573,7 @@ fn SMAABlendingWeightCalculation(texcoord: vec2<f32>, pixcoord: vec2<f32>, edges
         // Diagonals take priority; if a diagonal was found, skip the
         // horizontal/vertical processing.
         if (diag.r == -diag.g) {
-            let line = SMAASearchLine(offset0.xz, offset2.xy, offset0.y,
+            let line = SMAASearchLine(offset0.xz, offset2.xy, vec2<f32>(offset0.y, offset1.y),
                                       pixcoord.x, params.screen.x, pixelSize.x, false);
             let ends = (pixcoord.xx + vec2<f32>(-line.dist.x, line.dist.y)) * pixelSize.x;
 
@@ -588,7 +588,7 @@ fn SMAABlendingWeightCalculation(texcoord: vec2<f32>, pixcoord: vec2<f32>, edges
 
     if (e.r > 0.0) {
         // Edge at west.
-        let line = SMAASearchLine(offset1.yw, offset2.zw, offset1.x,
+        let line = SMAASearchLine(offset1.yw, offset2.zw, vec2<f32>(offset1.x, offset0.x),
                                   pixcoord.y, params.screen.y, pixelSize.y, true);
         let ends = (pixcoord.yy + vec2<f32>(-line.dist.x, line.dist.y)) * pixelSize.y;
 
